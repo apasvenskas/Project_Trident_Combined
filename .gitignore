@@ -1,0 +1,22 @@
+# Secrets & credentials
+.env
+.env.*
+*.key
+
+# Python / IDE / OS
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Local LEAN / data caches
+data/
+outputs/
+*.parquet
+*.csv
+*.log
