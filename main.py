@@ -3,9 +3,9 @@ from AlgorithmImports import *
 from collections import deque
 import json
 import math
-import urllib.request
 import numpy as np
 import pandas as pd
+import requests
 # endregion
 
 
@@ -27,7 +27,7 @@ class ProjectTridentV2(QCAlgorithm):
     """
 
     # --- Universe & Portfolio Caps ---
-    UNIVERSE_SIZE = 2000
+    UNIVERSE_SIZE = 800
     MIN_PRICE = 5.0
     MIN_DOLLAR_VOL = 1_000_000.0
     LARGE_CAP_MIN = 10e9
@@ -98,6 +98,9 @@ class ProjectTridentV2(QCAlgorithm):
         # Monthly universe & rebalance caches
         self.fundamental_cache = {}
         self.news_symbols = {}
+        self._logged_spy_wait = False
+        self._logged_empty_cache = False
+        self._logged_no_data = False
         self.add_universe(self.coarse_selection, self.fine_selection)
 
         # Daily market-open crisis circuit breaker & monthly rebalance
@@ -206,13 +209,12 @@ class ProjectTridentV2(QCAlgorithm):
 
     @staticmethod
     def _num(val, default: float = np.nan) -> float:
-        if val is None:
+        if val is None or isinstance(val, bool):
             return default
-        try:
+        if isinstance(val, (int, float, np.number)):
             f = float(val)
-            return f if np.isfinite(f) else default
-        except Exception:
-            return default
+            return f if math.isfinite(f) else default
+        return default
 
     @staticmethod
     def _pos(val) -> float:
@@ -271,7 +273,12 @@ class ProjectTridentV2(QCAlgorithm):
     # Daily Crisis Brake + Monthly Rebalance Execution
     # ------------------------------------------------------------------
     def daily_check_and_rebalance(self) -> None:
-        if self.is_warming_up or len(self.spy_closes) < 210:
+        if self.is_warming_up:
+            return
+        if len(self.spy_closes) < 210:
+            if not self._logged_spy_wait:
+                self.debug(f"Waiting for SPY history: {len(self.spy_closes)}/210 bars at {self.time.date()}")
+                self._logged_spy_wait = True
             return
 
         p, state, vol_fc = self._regime_probs_and_vol()
@@ -310,21 +317,28 @@ class ProjectTridentV2(QCAlgorithm):
     # ------------------------------------------------------------------
     def _rebalance_monthly(self, probs, scale: float) -> bool:
         if not self.fundamental_cache:
+            if not self._logged_empty_cache:
+                self.debug(f"Skip rebalance {self.time.date()}: fundamental_cache is empty")
+                self._logged_empty_cache = True
             return False
         symbols = [s for s in self.fundamental_cache if self.securities.contains_key(s) and self.securities[s].has_data]
         if len(symbols) < 40:
+            if not self._logged_no_data:
+                self.debug(f"Skip rebalance {self.time.date()}: only {len(symbols)}/{len(self.fundamental_cache)} symbols have data")
+                self._logged_no_data = True
             return False
 
-        hist = self.history(symbols, 504, Resolution.DAILY)
+        hist = self.history(symbols, 260, Resolution.DAILY)
         if hist.empty:
+            self.debug(f"Skip rebalance {self.time.date()}: history() returned empty for {len(symbols)} symbols")
             return False
 
+        sym_by_id = {str(s.id): s for s in symbols}
+        sym_by_val = {s.value: s for s in symbols}
         records = []
-        for s in symbols:
-            if s not in hist.index.get_level_values(0):
-                continue
-            df_s = hist.loc[s]
-            if len(df_s) < 252:
+        for sym_key, df_s in hist.groupby(level=0):
+            s = sym_key if sym_key in self.fundamental_cache else (sym_by_id.get(str(sym_key)) or sym_by_val.get(str(sym_key)))
+            if s is None or len(df_s) < 252:
                 continue
             closes = df_s["close"].to_numpy(dtype=float)
             vols = df_s["volume"].to_numpy(dtype=float)
@@ -342,6 +356,7 @@ class ProjectTridentV2(QCAlgorithm):
             records.append(row)
 
         if len(records) < 40:
+            self.debug(f"Skip rebalance {self.time.date()}: only {len(records)} records with >=252d history (hist rows={len(hist)})")
             return False
 
         df = pd.DataFrame(records)
@@ -464,13 +479,13 @@ class ProjectTridentV2(QCAlgorithm):
             'Return JSON with keys: {"turnaround_prob": float in [0,1], "value_trap_risk": float in [0,1], "is_trap_veto": bool}. '
             "Set is_trap_veto=true ONLY for severe permanent impairment (insolvency, fraud/restatement, or secular thesis break)."
         )
-        body = json.dumps({
+        body = {
             "contents": [{"parts": [{"text": prompt}]}],
             "generationConfig": {"temperature": 0.0, "responseMimeType": "application/json"},
-        }).encode("utf-8")
-        req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"}, method="POST")
-        with urllib.request.urlopen(req, timeout=8) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
+        }
+        resp = requests.post(url, json=body, timeout=8)
+        resp.raise_for_status()
+        data = resp.json()
         text = data["candidates"][0]["content"]["parts"][0]["text"]
         return json.loads(text)
 
