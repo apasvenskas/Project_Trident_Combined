@@ -135,69 +135,89 @@ class ProjectTridentV2(QCAlgorithm):
 
         rows = {}
         for f in fine:
-            try:
-                mcap = float(f.market_cap or 0.0)
-                if mcap <= 0:
-                    continue
-                sec_code = str(getattr(f.asset_classification, "morningstar_sector_code", "Unknown"))
-                val = f.valuation_ratios
-                prof = f.operation_ratios
-                fin = f.financial_statements
-
-                ev_to_ebitda = float(val.ev_to_ebitda) if val.ev_to_ebitda and val.ev_to_ebitda > 0 else np.nan
-                fcf_yield = float(val.fcf_yield) if val.fcf_yield is not None else np.nan
-                pe = float(val.pe_ratio) if val.pe_ratio and val.pe_ratio > 0 else np.nan
-                pb = float(val.pb_ratio) if val.pb_ratio and val.pb_ratio > 0 else np.nan
-
-                roe = float(prof.roe.one_year) if prof.roe.one_year is not None else np.nan
-                roa = float(prof.roa.one_year) if prof.roa.one_year is not None else np.nan
-                roic = float(prof.roic.one_year) if prof.roic.one_year is not None else np.nan
-                gm = float(prof.gross_margin.one_year) if prof.gross_margin.one_year is not None else np.nan
-                int_cov = float(prof.interest_coverage.one_year) if prof.interest_coverage.one_year is not None else np.nan
-                rev_g = float(prof.revenue_growth.one_year) if prof.revenue_growth.one_year is not None else np.nan
-
-                net_debt = float(fin.balance_sheet.net_debt.twelve_months or 0.0)
-                ebitda = float(fin.income_statement.ebitda.twelve_months or 0.0)
-                net_inc = float(fin.income_statement.net_income.twelve_months or 0.0)
-                ocf = float(fin.cash_flow_statement.operating_cash_flow.twelve_months or 0.0)
-                assets = float(fin.balance_sheet.total_assets.twelve_months or 0.0)
-                equity = float(fin.balance_sheet.stockholders_equity.twelve_months or 0.0)
-                shares = float(f.earning_reports.diluted_average_shares.twelve_months or 0.0)
-                shares_prev = float(f.earning_reports.diluted_average_shares.three_months or 0.0)  # fallback proxy
-
-                nd_ebitda = net_debt / ebitda if ebitda > 0 else (99.0 if net_debt > 0 else 0.0)
-                accruals = (net_inc - ocf) / assets if assets > 0 else np.nan
-                dilution = (shares / shares_prev - 1.0) if (shares > 0 and shares_prev > 0) else 0.0
-
-                rows[f.symbol] = {
-                    "symbol": f.symbol,
-                    "ticker": f.symbol.value,
-                    "sector": sec_code,
-                    "mcap": mcap,
-                    "cap_tier": "small" if mcap < self.SMALL_CAP_MAX else ("mid" if mcap < self.LARGE_CAP_MIN else "large"),
-                    "ey": (1.0 / pe) if np.isfinite(pe) and pe > 0 else np.nan,
-                    "fcf_y": fcf_yield,
-                    "ebit_ev": (1.0 / ev_to_ebitda) if np.isfinite(ev_to_ebitda) and ev_to_ebitda > 0 else np.nan,
-                    "bp": (1.0 / pb) if np.isfinite(pb) and pb > 0 else np.nan,
-                    "roe": roe,
-                    "roa": roa,
-                    "roic": roic,
-                    "gm": gm,
-                    "accruals_neg": -accruals if np.isfinite(accruals) else np.nan,
-                    "int_cov": int_cov,
-                    "nd_ebitda": nd_ebitda,
-                    "neg_equity": equity <= 0,
-                    "ocf": ocf,
-                    "rev_g": rev_g,
-                    "dilution": dilution,
-                }
-            except Exception:
+            mcap = float(f.market_cap or 0.0)
+            if mcap <= 0:
                 continue
 
+            sec_code = str(f.asset_classification.morningstar_sector_code)
+            val = f.valuation_ratios
+            prof = f.operation_ratios
+            bs = f.financial_statements.balance_sheet
+            inc = f.financial_statements.income_statement
+            cf = f.financial_statements.cash_flow_statement
+            er = f.earning_reports
+
+            ev_to_ebitda = self._pos(val.ev_to_ebitda)
+            fcf_yield = self._num(val.fcf_yield)
+            pe = self._pos(val.pe_ratio)
+            pb = self._pos(val.pb_ratio)
+
+            roe = self._num(prof.roe.one_year)
+            roa = self._num(prof.roa.one_year)
+            roic = self._num(prof.roic.one_year)
+            gm = self._num(prof.gross_margin.one_year)
+            int_cov = self._num(prof.interest_coverage.one_year)
+            rev_g = self._num(prof.revenue_growth.one_year)
+
+            lt_debt = self._num(bs.long_term_debt.twelve_months, 0.0)
+            st_debt = self._num(bs.current_debt_and_capital_lease_obligation.twelve_months, 0.0)
+            cash = self._num(bs.cash_and_cash_equivalents.twelve_months, 0.0)
+            net_debt = (lt_debt + st_debt) - cash
+
+            ebitda = self._num(inc.ebitda.twelve_months, 0.0)
+            net_inc = self._num(inc.net_income.twelve_months, np.nan)
+            ocf = self._num(cf.operating_cash_flow.twelve_months, np.nan)
+            assets = self._num(bs.total_assets.twelve_months, np.nan)
+            equity = self._num(bs.stockholders_equity.twelve_months, 0.0)
+
+            shares = self._num(er.diluted_average_shares.twelve_months, 0.0)
+            shares_prev = self._num(er.diluted_average_shares.three_months, 0.0)
+
+            nd_ebitda = (net_debt / ebitda) if (np.isfinite(ebitda) and ebitda > 0) else (99.0 if net_debt > 0 else 0.0)
+            accruals = ((net_inc - ocf) / assets) if (np.isfinite(net_inc) and np.isfinite(ocf) and np.isfinite(assets) and assets > 0) else np.nan
+            dilution = (shares / shares_prev - 1.0) if (shares > 0 and shares_prev > 0) else 0.0
+
+            rows[f.symbol] = {
+                "symbol": f.symbol,
+                "ticker": f.symbol.value,
+                "sector": sec_code,
+                "mcap": mcap,
+                "cap_tier": "small" if mcap < self.SMALL_CAP_MAX else ("mid" if mcap < self.LARGE_CAP_MIN else "large"),
+                "ey": (1.0 / pe) if np.isfinite(pe) else np.nan,
+                "fcf_y": fcf_yield,
+                "ebit_ev": (1.0 / ev_to_ebitda) if np.isfinite(ev_to_ebitda) else np.nan,
+                "bp": (1.0 / pb) if np.isfinite(pb) else np.nan,
+                "roe": roe,
+                "roa": roa,
+                "roic": roic,
+                "gm": gm,
+                "accruals_neg": -accruals if np.isfinite(accruals) else np.nan,
+                "int_cov": int_cov,
+                "nd_ebitda": nd_ebitda,
+                "neg_equity": equity <= 0,
+                "ocf": ocf if np.isfinite(ocf) else 0.0,
+                "rev_g": rev_g,
+                "dilution": dilution,
+            }
+
         self.fundamental_cache = rows
-        # Keep existing holdings + candidate universe active so we can compute 252d price/vol features
         selected = set(rows.keys()) | set(self.held_symbols)
         return list(selected)
+
+    @staticmethod
+    def _num(val, default: float = np.nan) -> float:
+        if val is None:
+            return default
+        try:
+            f = float(val)
+            return f if np.isfinite(f) else default
+        except Exception:
+            return default
+
+    @staticmethod
+    def _pos(val) -> float:
+        f = ProjectTridentV2._num(val, np.nan)
+        return f if (np.isfinite(f) and f > 0) else np.nan
 
     def on_securities_changed(self, changes) -> None:
         if self.enable_llm:
@@ -239,7 +259,7 @@ class ProjectTridentV2(QCAlgorithm):
         exps = np.exp(np.clip([s_bull, s_chop, s_bear], -15.0, 15.0))
         probs = exps / exps.sum()
         p = {"bull": float(probs[0]), "chop": float(probs[1]), "bear": float(probs[2])}
-        state = max(p, key=p.get)
+        state = max(p.items(), key=lambda kv: kv[1])[0]
         return p, state, vol_fc
 
     def _target_scale(self, p, vol_fc: float) -> float:
@@ -259,9 +279,9 @@ class ProjectTridentV2(QCAlgorithm):
         month_key = (self.time.year, self.time.month)
 
         if self.last_rebalance_month != month_key:
-            self.last_rebalance_month = month_key
-            self.held_scale = target_scale
-            self._rebalance_monthly(p, self.held_scale)
+            if self._rebalance_monthly(p, target_scale):
+                self.last_rebalance_month = month_key
+                self.held_scale = target_scale
             return
 
         # Intra-month emergency crisis circuit breaker (ScaleParams.v2)
@@ -288,16 +308,16 @@ class ProjectTridentV2(QCAlgorithm):
     # ------------------------------------------------------------------
     # Phase 1 + Phase 2 + Phase 3 Cross-Sectional Monthly Rebalance
     # ------------------------------------------------------------------
-    def _rebalance_monthly(self, probs, scale: float) -> None:
+    def _rebalance_monthly(self, probs, scale: float) -> bool:
         if not self.fundamental_cache:
-            return
+            return False
         symbols = [s for s in self.fundamental_cache if self.securities.contains_key(s) and self.securities[s].has_data]
         if len(symbols) < 40:
-            return
+            return False
 
         hist = self.history(symbols, 504, Resolution.DAILY)
         if hist.empty:
-            return
+            return False
 
         records = []
         for s in symbols:
@@ -322,14 +342,14 @@ class ProjectTridentV2(QCAlgorithm):
             records.append(row)
 
         if len(records) < 40:
-            return
+            return False
 
         df = pd.DataFrame(records)
         df["value_z"] = self._composite_z(df, ["ey", "fcf_y", "ebit_ev", "bp"], min_valid=2)
         df["quality_z"] = self._composite_z(df, ["roe", "roa", "roic", "gm", "accruals_neg"], min_valid=3)
         df = df[df["value_z"].notna() & df["quality_z"].notna()].copy()
         if len(df) < 20:
-            return
+            return False
 
         df["vq_raw"] = 0.5 * df["value_z"] + 0.5 * df["quality_z"]
         df["mom_z"] = self._zscore(df["mom_12_1"])
@@ -362,7 +382,7 @@ class ProjectTridentV2(QCAlgorithm):
         fallen = (df["dd_504"] < self.FALLEN_DD) & (df["mom_z"] < -0.5)
         df = df[~fallen].copy()
         if df.empty:
-            return
+            return False
 
         # Phase 2 v2 Regime-Tilted Factor Score
         w_f = np.zeros(3)
@@ -380,19 +400,27 @@ class ProjectTridentV2(QCAlgorithm):
             sl = self._apply_gemini_veto_sentiment(sl)
 
         # Turnover-buffered Top-40 Selection
-        sl = sl.sort_values(["final_score" if "final_score" in sl.columns else "phase2_score", "ticker"], ascending=[False, True]).reset_index(drop=True)
+        score_col = "final_score" if "final_score" in sl.columns else "phase2_score"
+        sl = sl.sort_values([score_col, "ticker"], ascending=[False, True]).reset_index(drop=True)
         sl["rank"] = np.arange(1, len(sl) + 1)
-        keep = [r for r in sl.itertuples() if r.symbol in self.held_symbols and r.rank <= self.BUFFER_RANK][:self.TOP_N]
-        keep_syms = {r.symbol for r in keep}
-        for r in sl.itertuples():
+        keep_syms = {
+            sym for sym, rnk in zip(sl["symbol"].tolist(), sl["rank"].tolist())
+            if sym in self.held_symbols and int(rnk) <= self.BUFFER_RANK
+        }
+        if len(keep_syms) > self.TOP_N:
+            keep_syms = set(list(keep_syms)[:self.TOP_N])
+        for sym in sl["symbol"].tolist():
             if len(keep_syms) >= self.TOP_N:
                 break
-            keep_syms.add(r.symbol)
+            keep_syms.add(sym)
 
         sel = sl[sl["symbol"].isin(keep_syms)].set_index("symbol")
         weights = self._cap_weights(sel, gross=scale)
         self._execute_weights(weights, sel["adv20"])
         self.held_symbols = set(weights.index)
+        if self.last_rebalance_month is None:
+            self.debug(f"First rebalance {self.time.date()}: cache={len(self.fundamental_cache)} elig={len(df)} pos={len(weights)} scale={scale:.2f}")
+        return True
 
     # ------------------------------------------------------------------
     # Optional Phase 3 Gemini Flash-Lite Scoring (Graceful Offline Fallback)
@@ -416,7 +444,7 @@ class ProjectTridentV2(QCAlgorithm):
                 if not titles:
                     continue
                 sl.at[idx, "has_news"] = 1
-                res = self._call_gemini_flash_lite(row["cap_tier"], row["sector"], titles)
+                res = self._call_gemini_flash_lite(str(row["cap_tier"]), str(row["sector"]), titles)
                 if res:
                     sl.at[idx, "is_trap_veto"] = bool(res.get("is_trap_veto", False))
                     sl.at[idx, "net_turnaround"] = float(res.get("turnaround_prob", 0.5)) - float(res.get("value_trap_risk", 0.5))
