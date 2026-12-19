@@ -6,444 +6,1172 @@ import math
 import numpy as np
 import pandas as pd
 import requests
+from scipy.optimize import minimize
 # endregion
 
 
-class ProjectTridentV2(QCAlgorithm):
+class ProjectTridentV3(QCAlgorithm):
     """
-    Project Trident v2 (Amendment A2 — Best Performing S3a_+llm_veto_sentiment)
-    ---------------------------------------------------------------------------
-    3-Phase Systematic US Value + Quality + Regime + Vol-Scaled + LLM Veto Strategy:
-      - Phase 1 (Jimmy): Cross-sectional Value + Quality (50% sector-neutral / 50% universe),
-        2-tier small-cap distress screen, soft penalties for peak cyclicality & high operating
-        leverage, and hard fallen-growth cooling gate.
-      - Phase 2 (Haeyun): 3-state causal macro/SPY regime factor rotation (TILTS_V2: Bull/Chop/Bear
-        across VQ, 12-1 Momentum, and Low-Vol) + GARCH(1,1) / EWMA unlevered volatility scaling
-        (sigma_target=0.20, L_max=1.0, L_min=0.35, monthly cadence + emergency crisis circuit breaker).
-      - Phase 3 (Audrius): Optional Gemini Flash-Lite headline trap-veto & turnaround sentiment tilt
-        on the top-60 shortlist (gracefully falls back to neutral pass-through if no API key/news).
-      - Execution: Top-40 with rank-55 turnover buffer, 5% large/mid cap, 3% small-cap, 25% sector
-        cap, and 5% 20-day ADV participation cap.
+    Project Trident V3 (Amendment A3) — QuantConnect LEAN Implementation
+    --------------------------------------------------------------------
+    4-Layer Systematic US Equities Strategy faithful to local Amendment A3:
+      - Layer 1 (Alpha): Phase1Params.v3() PIT US common-stock multi-cap universe
+        (~2,000 names/mo via coarse price tracker + monthly fine scoring, only ~50-60
+        subscribed equities), 4-metric Value + clean 5-metric Quality (GPA, ROE, ROA,
+        CFOA, -Dilution YoY), 2-tier small-cap anti-junk screen, soft peak-cyclical &
+        operating-leverage penalties, static (0.45 VQ / 0.40 Mom / 0.15 LowVol) score,
+        top-50 / buffer-150 / shortlist-150, sqrt-inv-vol weighting (vol_63 -> vol_126
+        -> 0.35, clip 0.12-1.50), optional Gemini Flash-Lite veto + 0.25 z(sentiment),
+        and 5% large/mid, 3% small, 25% sector concentration caps.
+      - Layer 2 (Regime): Closed-form causal dual-layer regime S_dual = clip(0.65*S_macro
+        + 0.35*S_port, 0, 1) using SPY/IWM MA50/MA200, CBOE VIX9D/VIX & VIX/VIX3M term
+        structure, PIT Breadth200, and shadow unscaled portfolio EMA50/EMA100.
+      - Layer 3 (Risk): Portfolio-matched causal risk targeting — RiskMetrics EWMA
+        (lam=0.94, init=15%) alpha vol, 63d causal rolling beta vs IWM (clip [0.30, 1.35],
+        prior 1.0), expanding GJR-GARCH(1,1) SPY vol, deadband=0.04, rescale_from_base.
+      - Layer 4 (Hedge & Cash Sweep): Native short SPY/IWM index hedge (deadband=0.04,
+        forced on rebalance/scale days) + safe margin-aware idle cash sweep into BIL/SHV.
+
+    QuantConnect Project Parameters:
+      - book_mode      : Default "V3_2_Primary_IWM_Neutral"
+                         Options: V3_2_Primary_IWM_Neutral | V3_2b_Def60_IWM_Neutral |
+                                  V3_3_CapMatched_Neutral | V3_3b_CapMatched_DynRegime |
+                                  V3_3c_CapMatched_AlphaCPPI | V3_0_Alpha_Unscaled |
+                                  V3_1_LongOnly_AllCap | V3_1b_LongOnly_MidLarge
+      - cash_sweep     : Default "BIL" ("BIL" | "SHV" | "NONE")
+      - margin_mode    : Default "portfolio_margin" ("portfolio_margin" 4x IBKR PM | "reg_t" 2x Reg-T)
+      - gemini_api_key : Default "" (empty = offline neutral pass-through)
     """
 
-    # --- Universe & Portfolio Caps ---
-    UNIVERSE_SIZE = 800
-    MIN_PRICE = 5.0
-    MIN_DOLLAR_VOL = 1_000_000.0
+    # --- Universe & Liquidity Rules (data/universe_builder.py) ---
+    PRICE_FLOOR = 3.0
+    ADV_FLOOR_SMALL = 2_000_000.0
+    ADV_FLOOR_MIDLARGE = 10_000_000.0
+    COARSE_DV_PREFILTER = 1_000_000.0
+    MIN_HISTORY_BARS = 252
+    BOOTSTRAP_BARS = 300
+    BOOTSTRAP_CHUNK = 300
     LARGE_CAP_MIN = 10e9
     SMALL_CAP_MAX = 2e9
+    FUND_STALE_FILE_DAYS = 420
+    US_EXCHANGES = {"NYS", "NAS", "ASE", "ARCX", "BATS"}
 
-    TOP_N = 40
-    BUFFER_RANK = 55
-    SHORTLIST_N = 60
-
+    # --- Portfolio Caps & Execution (config.py & portfolio_engine.py) ---
     CAP_LM = 0.05
     CAP_SMALL = 0.03
     CAP_SECTOR = 0.25
     ADV_PARTICIPATION_CAP = 0.05
+    EQUITY_TRADE_MIN_DW = 0.0002       # $200 on $1M so 0.04 scale trades (~0.0008/stock across 50 names) execute
+    HEDGE_DEADBAND = 0.04
+    SWEEP_DEADBAND = 0.03
+    CASH_RESERVE_FRAC = 0.05           # keeps >=5% positive cashbook balance (zero margin debit interest)
 
-    # --- Phase 1 v2 Parameters ---
+    # --- Phase 1 v3 Parameters (features/phase1_fundamentals.py) ---
     WINSOR_Q = 0.01
     SECTOR_WEIGHT = 0.50
+    MIN_VALUE_METRICS = 3
+    MIN_QUALITY_METRICS_V3 = 3
+    NEG_EQUITY_ROE_Z = -1.0
+    SC_QUALITY_MIN = 0.0
     SC_INT_COV_MIN = 1.5
     SC_NETDEBT_EBITDA_MAX = 4.0
     SC_DILUTION_MAX = 0.20
     SC_DD_MIN = -0.80
     SC_SOFT_STEP = 0.25
     SC_SOFT_CAP = 0.75
+    PEAK_OWN_PCT = 0.80
     PEAK_PEN_W = 0.25
     OPLEV_PEN_W = 0.20
-    FALLEN_DD = -0.35
 
-    # --- Phase 2 v2 Parameters ---
-    TILTS_V2 = {
-        "bull": (0.45, 0.40, 0.15),
-        "chop": (0.45, 0.30, 0.25),
-        "bear": (0.40, 0.20, 0.40),
-    }
-    SIGMA_TARGET = 0.20
-    L_MIN = 0.35
-    L_MAX = 1.00
-    REGIME_MULT = {"bull": 1.00, "chop": 0.90, "bear": 0.70}
-    CRISIS_JUMP = 0.25
-    CRISIS_VOL = 0.35
+    # --- Layer 1 Static Factor Weights (V3: rotation=False -> TILTS_V2["bull"]) ---
+    W_VQ = 0.45
+    W_MOM = 0.40
+    W_LOWVOL = 0.15
+
+    # --- Layer 2 Dual-Regime Weights (features/phase2_dual_regime.py) ---
+    W_MACRO = 0.65
+    W_PORT = 0.35
+    MACRO_EMA_SPAN = 3
+    PORT_EMA_SPAN = 5
+    BREADTH_MIN_NAMES = 50
+    BREADTH_THRESHOLD = 0.45
+
+    # --- Layer 3 Causal Risk Parameters (features/phase2_vol_scaling.py) ---
+    EWMA_LAM = 0.94
+    EWMA_INIT_VOL = 0.15
+    BETA_WIN = 63
+    BETA_MIN_OBS = 40
+    BETA_CLIP_LO = 0.30
+    BETA_CLIP_HI = 1.35
+    GARCH_REFIT_EVERY = 21
+    GARCH_MIN_TRAIN = 504
+    GARCH_MULT = 1.05
+    H_FLOOR = 0.65
+    REGIME_CUT = 0.65
+    SCALE_DEADBAND = 0.04
+    CPPI_DD_HI = -0.045
+    CPPI_DD_LO = -0.095
+    CPPI_FLOOR = 0.25
 
     # --- Phase 3 Optional Gemini Parameters ---
     GEMINI_MODEL = "gemini-3.5-flash-lite"
+    LLM_WEIGHT_V3 = 0.25
+
+    # --- V3 Book Specifications (research/amendment_a3.py) ---
+    BOOK_CONFIGS = {
+        "V3_0_Alpha_Unscaled": {
+            "top_n": 50, "buffer_rank": 150, "shortlist": 150, "weighting": "sqrt_inv_vol",
+            "defensive_factors": False, "cap_filter": "all",
+            "risk_mode": "unscaled", "hedge_mode": "none",
+            "sigma_target": 1.00, "l_min": 1.00, "l_max": 1.00,
+        },
+        "V3_1_LongOnly_AllCap": {
+            "top_n": 50, "buffer_rank": 150, "shortlist": 150, "weighting": "sqrt_inv_vol",
+            "defensive_factors": False, "cap_filter": "all",
+            "risk_mode": "long_only", "hedge_mode": "none",
+            "sigma_target": 0.09, "l_min": 0.00, "l_max": 1.00,
+        },
+        "V3_1b_LongOnly_MidLarge": {
+            "top_n": 50, "buffer_rank": 150, "shortlist": 150, "weighting": "sqrt_inv_vol",
+            "defensive_factors": False, "cap_filter": "mid_large",
+            "risk_mode": "long_only", "hedge_mode": "none",
+            "sigma_target": 0.09, "l_min": 0.00, "l_max": 1.00,
+        },
+        "V3_2_Primary_IWM_Neutral": {
+            "top_n": 50, "buffer_rank": 150, "shortlist": 150, "weighting": "sqrt_inv_vol",
+            "defensive_factors": False, "cap_filter": "all",
+            "risk_mode": "beta_neutral_iwm", "hedge_mode": "iwm_beta",
+            "sigma_target": 0.08, "l_min": 0.25, "l_max": 1.00,
+        },
+        "V3_2b_Def60_IWM_Neutral": {
+            "top_n": 60, "buffer_rank": 180, "shortlist": 180, "weighting": "inv_vol",
+            "defensive_factors": True, "cap_filter": "all",
+            "risk_mode": "beta_neutral_iwm", "hedge_mode": "iwm_beta",
+            "sigma_target": 0.08, "l_min": 0.25, "l_max": 1.00,
+        },
+        "V3_3_CapMatched_Neutral": {
+            "top_n": 50, "buffer_rank": 150, "shortlist": 150, "weighting": "sqrt_inv_vol",
+            "defensive_factors": False, "cap_filter": "all",
+            "risk_mode": "beta_neutral_cm", "hedge_mode": "cap_matched",
+            "sigma_target": 0.08, "l_min": 0.25, "l_max": 1.00,
+        },
+        "V3_3b_CapMatched_DynRegime": {
+            "top_n": 50, "buffer_rank": 150, "shortlist": 150, "weighting": "sqrt_inv_vol",
+            "defensive_factors": False, "cap_filter": "all",
+            "risk_mode": "dyn_hedged_cm", "hedge_mode": "cap_matched_dyn",
+            "sigma_target": 0.09, "l_min": 0.25, "l_max": 1.00,
+        },
+        "V3_3c_CapMatched_AlphaCPPI": {
+            "top_n": 50, "buffer_rank": 150, "shortlist": 150, "weighting": "sqrt_inv_vol",
+            "defensive_factors": False, "cap_filter": "all",
+            "risk_mode": "cppi_cm", "hedge_mode": "cap_matched",
+            "sigma_target": 0.08, "l_min": 0.00, "l_max": 1.00,
+        },
+    }
 
     def initialize(self) -> None:
         self.set_start_date(2017, 1, 3)
         self.set_end_date(2026, 11, 30)
         self.set_cash(1_000_000)
 
-        self.set_brokerage_model(BrokerageName.INTERACTIVE_BROKERS_BROKERAGE, AccountType.CASH)
-        self.universe_settings.resolution = Resolution.DAILY
-        self.universe_settings.data_normalization_mode = DataNormalizationMode.RAW
+        # Margin account fixes V2's CASH T+2 unsettled lockup and enables SPY/IWM short hedges.
+        # Default "portfolio_margin" (4x leverage) mirrors IBKR Portfolio Margin on a $1M hedged book
+        # so L+H up to 2.24x + full BIL collateral sweep never trigger Reg-T buying power rejections.
+        margin_param = (self.get_parameter("margin_mode") or "portfolio_margin").strip().lower()
+        self.margin_mode = "reg_t" if margin_param in ("reg_t", "regt", "2x") else "portfolio_margin"
+        self.equity_leverage = 2.0 if self.margin_mode == "reg_t" else 4.0
+        self.max_core_gross = 1.72 if self.margin_mode == "reg_t" else 2.60
+        self.max_total_gross_with_sweep = 1.65 if self.margin_mode == "reg_t" else 3.20
 
-        # Macro / Vol benchmark
-        self.spy = self.add_equity("SPY", Resolution.DAILY, data_normalization_mode=DataNormalizationMode.ADJUSTED).symbol
+        self.set_brokerage_model(BrokerageName.INTERACTIVE_BROKERS_BROKERAGE, AccountType.MARGIN)
+        self.settings.free_portfolio_value_percentage = 0.01
+
+        # ADJUSTED mode fixes V2's RAW split-corruption in momentum/vol/drawdown
+        self.universe_settings.resolution = Resolution.DAILY
+        self.universe_settings.data_normalization_mode = DataNormalizationMode.ADJUSTED
+        self.universe_settings.fill_forward = True
+        self.universe_settings.asynchronous = False
+        self.universe_settings.leverage = self.equity_leverage
+
+        # Seed newly added monthly equities with prior-close prices AND apply IBKR Portfolio Margin leverage
+        self._base_security_initializer = BrokerageModelSecurityInitializer(
+            self.brokerage_model,
+            FuncSecuritySeeder(self.get_last_known_prices),
+        )
+        self.set_security_initializer(self._custom_security_initializer)
+
+        # --- Parse QuantConnect Project Parameters ---
+        raw_mode = (self.get_parameter("book_mode") or "V3_2_Primary_IWM_Neutral").strip()
+        if raw_mode not in self.BOOK_CONFIGS:
+            self.debug(f"Unknown book_mode '{raw_mode}', defaulting to V3_2_Primary_IWM_Neutral")
+            raw_mode = "V3_2_Primary_IWM_Neutral"
+        self.book_mode = raw_mode
+        self.cfg = self.BOOK_CONFIGS[self.book_mode]
+        self.uses_dual_regime = self.cfg["risk_mode"] in ("long_only", "dyn_hedged_cm")
+        self.uses_garch = self.cfg["risk_mode"] in ("long_only", "dyn_hedged_cm")
+        self.uses_cppi = self.cfg["risk_mode"] == "cppi_cm"
+
+        sweep_param = (self.get_parameter("cash_sweep") or "BIL").strip().upper()
+        self.cash_sweep_ticker = sweep_param if sweep_param in ("BIL", "SHV") else "NONE"
+
+        self.gemini_api_key = (self.get_parameter("gemini_api_key") or "").strip()
+        enable_llm_param = (self.get_parameter("enable_llm") or "").strip().lower()
+        self.enable_llm = bool(self.gemini_api_key) and (enable_llm_param != "false")
+
+        # --- Core Benchmark, Hedge, Cash-Sweep & CBOE Volatility Feeds ---
+        self.spy = self.add_equity(
+            "SPY", Resolution.DAILY, data_normalization_mode=DataNormalizationMode.ADJUSTED
+        ).symbol
+        self.iwm = self.add_equity(
+            "IWM", Resolution.DAILY, data_normalization_mode=DataNormalizationMode.ADJUSTED
+        ).symbol
         self.set_benchmark(self.spy)
 
-        # Optional Gemini API key from QuantConnect Project Parameters ("gemini_api_key")
-        self.gemini_api_key = self.get_parameter("gemini_api_key") or ""
-        self.enable_llm = bool(self.gemini_api_key.strip())
+        self.cash_etf = None
+        if self.cash_sweep_ticker != "NONE":
+            self.cash_etf = self.add_equity(
+                self.cash_sweep_ticker, Resolution.DAILY, data_normalization_mode=DataNormalizationMode.ADJUSTED
+            ).symbol
 
-        # State tracking (strictly causal: updated from prior-close data)
-        self.spy_closes = deque(maxlen=260)
-        self.garch_var = (0.16 ** 2) / 252.0  # long-run daily variance seed
-        self.held_scale = 1.0
+        self.vix = self._try_add_cboe("VIX")
+        self.vix9d = self._try_add_cboe("VIX9D")
+        self.vix3m = self._try_add_cboe("VIX3M")
+
+        self.reserved_symbols = {
+            s for s in (self.spy, self.iwm, self.cash_etf, self.vix, self.vix9d, self.vix3m) if s is not None
+        }
+
+        # --- Sector & Industry Classification Codes (Resolved Safely) ---
+        self._init_classification_codes()
+
+        # --- Coarse Price/Volume & Quarterly Fundamental Caches ---
+        self.px_hist = {}           # Symbol -> deque[(date_ord, adj_price)] maxlen=505
+        self.dv_hist = {}           # Symbol -> deque[dollar_volume] maxlen=25
+        self.last_seen_ord = {}     # Symbol -> date_ord for periodic stale pruning
+        self.q_hist = {}            # Symbol -> deque[dict] maxlen=16 (deduplicated quarters)
+        self.share_hist = {}        # Symbol -> deque[(date_ord, shares_dil, shares_basic)] maxlen=24
+        self.last_eligible_symbols = set()
+        self.latest_breadth200 = np.nan
+
+        # --- Causal Macro / Market / GARCH State (Strictly <= close(t-1)) ---
+        self.spy_closes = deque(maxlen=600)
+        self.iwm_closes = deque(maxlen=260)
+        self.spy_log_rets = []      # full expanding daily log returns for GJR-GARCH(1,1)
+        self.spy_lret_by_ord = {}   # date_ord -> daily SPY log return (for def60 ivol_126)
+        self.vix_val = np.nan
+        self.vix9d_val = np.nan
+        self.vix3m_val = np.nan
+        self.garch_params = None
+        self.garch_s2 = (0.16 ** 2) / 252.0
+        self.vol_garch_spy = 0.16
+        self.last_bar_date = None
+        self.last_macro_eval_date = None
+
+        # --- Layer 2 Dual-Regime EMA State ---
+        self.s_macro_ema = None
+        self.s_macro = 0.0
+        self.eq_u = 1.0
+        self.eq_u_ema50 = None
+        self.eq_u_ema100 = None
+        self.s_port_ema = None
+        self.s_port = 0.0
+        self.s_dual = 0.0
+
+        # --- Layer 3 Portfolio-Matched Causal Risk State ---
+        self.shadow_w = {}          # Symbol -> drifted unscaled long weight (sum ~1.0)
+        self.shadow_prev_px = {}    # Symbol -> prior session adjusted close
+        self.shadow_rebalanced_today = False
+        self.ru_iwm_pairs = deque(maxlen=self.BETA_WIN)
+        self.beta_iwm = 1.0
+        self.ewma_var_alpha_iwm = (self.EWMA_INIT_VOL ** 2) / 252.0
+        self.ewma_var_alpha_cm = (self.EWMA_INIT_VOL ** 2) / 252.0
+        self.ewma_var_long = (self.EWMA_INIT_VOL ** 2) / 252.0
+        self.sigma_alpha_iwm = self.EWMA_INIT_VOL
+        self.sigma_alpha_cm = self.EWMA_INIT_VOL
+        self.sigma_long_ewma = self.EWMA_INIT_VOL
+
+        # Shadow V3_3 book state (used strictly by V3_3c_CapMatched_AlphaCPPI)
+        self.shadow_v33_eq = 1.0
+        self.shadow_v33_peak = 1.0
+        self.shadow_v33_g = None
+        self.cppi_mult = 1.0
+
+        # --- Active Portfolio & Rebalance State ---
+        self.base_targets = {}      # Symbol -> pre-scale base weight (sum <= 1.0)
+        self.base_adv20 = {}        # Symbol -> 20d median dollar volume
+        self.w_spy_cm = 0.0
+        self.w_iwm_cm = 0.0
+        self.held_scale = None
         self.last_rebalance_month = None
-        self.held_symbols = set()
-
-        # Monthly universe & rebalance caches
-        self.fundamental_cache = {}
+        self.pending_rebalance = None
+        self.held_target_symbols = set()
         self.news_symbols = {}
-        self._logged_spy_wait = False
-        self._logged_empty_cache = False
-        self._logged_no_data = False
-        self.add_universe(self.coarse_selection, self.fine_selection)
+        self.rebalance_count = 0
+        self.scale_trade_count = 0
+        self.hedge_trade_count = 0
+        self._diag_stats = []
+        self._last_prune_year = None
+        self._last_plot_week = None
 
-        # Daily market-open crisis circuit breaker & monthly rebalance
+        # --- Universe & Scheduling ---
+        self.add_universe(self.coarse_selection, self.fine_selection)
         self.schedule.on(
             self.date_rules.every_day(self.spy),
             self.time_rules.after_market_open(self.spy, 1),
-            self.daily_check_and_rebalance,
+            self.on_market_open,
         )
 
-        self.set_warm_up(260, Resolution.DAILY)
+        # Warm up 510 trading days of static SPY/IWM/BIL/VIX feeds (<1s; universe does not run in warmup)
+        self.set_warm_up(510, Resolution.DAILY)
+
+        self.debug(
+            f"Initialized ProjectTridentV3 | book={self.book_mode} | margin={self.margin_mode}({self.equity_leverage:.0f}x) "
+            f"| cash_sweep={self.cash_sweep_ticker} | llm={self.enable_llm}"
+        )
+
+    def _custom_security_initializer(self, security) -> None:
+        self._base_security_initializer.initialize(security)
+        if security.type == SecurityType.EQUITY:
+            security.set_leverage(self.equity_leverage)
+
+    def _try_add_cboe(self, ticker: str):
+        try:
+            return self.add_data(CBOE, ticker, Resolution.DAILY).symbol
+        except Exception as e:
+            self.debug(f"CBOE {ticker} unavailable ({e}); proceeding with neutral fallback")
+            return None
+
+    def _init_classification_codes(self) -> None:
+        self.fin_sector_code = int(getattr(MorningstarSectorCode, "FINANCIAL_SERVICES", 103))
+        self.cyclical_sector_codes = {
+            int(getattr(MorningstarSectorCode, "BASIC_MATERIALS", 101)),
+            int(getattr(MorningstarSectorCode, "CONSUMER_CYCLICAL", 102)),
+            int(getattr(MorningstarSectorCode, "FINANCIAL_SERVICES", 103)),
+            int(getattr(MorningstarSectorCode, "ENERGY", 309)),
+            int(getattr(MorningstarSectorCode, "INDUSTRIALS", 310)),
+        }
+        self.cyclical_ind_group_codes = set()
+        for name, fallback in (
+            ("SEMICONDUCTORS", 31120),
+            ("HARDWARE", 31130),
+            ("AUTOS", 10200),
+            ("METALS_AND_MINING", 10140),
+            ("STEEL", 10150),
+            ("CHEMICALS", 10120),
+            ("CONSTRUCTION", 31030),
+            ("TRANSPORTATION", 31090),
+            ("OIL_AND_GAS", 30910),
+        ):
+            val = getattr(MorningstarIndustryGroupCode, name, fallback) if "MorningstarIndustryGroupCode" in globals() else fallback
+            try:
+                self.cyclical_ind_group_codes.add(int(val))
+            except Exception:
+                pass
 
     # ------------------------------------------------------------------
-    # Universe Selection (Monthly Refresh on Fine Fundamentals)
+    # Universe Selection: Daily Coarse Tracker + Monthly Fine V3 Scorer
     # ------------------------------------------------------------------
     def coarse_selection(self, coarse):
         if self.is_warming_up:
             return []
+
+        d_ord = self.time.date().toordinal()
+        px_hist = self.px_hist
+        dv_hist = self.dv_hist
+        seen_map = self.last_seen_ord
+
+        # Periodic memory hygiene (once per year drop symbols unseen for >120 calendar days)
+        yr = self.time.year
+        if self._last_prune_year != yr:
+            self._last_prune_year = yr
+            stale_cut = d_ord - 120
+            stale_syms = [
+                s for s, lo in list(seen_map.items())
+                if lo < stale_cut and s not in self.held_target_symbols and s not in self.last_eligible_symbols
+            ]
+            for s in stale_syms:
+                px_hist.pop(s, None)
+                dv_hist.pop(s, None)
+                seen_map.pop(s, None)
+                self.q_hist.pop(s, None)
+                self.share_hist.pop(s, None)
+
         month_key = (self.time.year, self.time.month)
-        if self.last_rebalance_month == month_key:
+        need_monthly = (self.last_rebalance_month != month_key) and (self.pending_rebalance is None)
+        coarse_candidates = [] if need_monthly else None
+
+        for c in coarse:
+            if not c.has_fundamental_data:
+                continue
+            ap = float(c.adjusted_price or 0.0)
+            if not (ap > 0.0 and math.isfinite(ap)):
+                continue
+            sym = c.symbol
+            dv = float(c.dollar_volume or 0.0)
+            raw_px = float(c.price or 0.0)
+            c_end = getattr(c, "end_time", None) or getattr(c, "time", None)
+            bar_ord = c_end.date().toordinal() if (c_end is not None and hasattr(c_end, "date")) else d_ord
+
+            buf = px_hist.get(sym)
+            if buf is None:
+                if raw_px < self.PRICE_FLOOR or dv < 500_000.0:
+                    continue
+                buf = deque(maxlen=505)
+                px_hist[sym] = buf
+                dv_hist[sym] = deque(maxlen=25)
+
+            # Note: CoarseFundamental.adjusted_price is ALREADY continuously split- and dividend-adjusted
+            # across the entire factor file (matching DataNormalizationMode.ADJUSTED). Do NOT multiply by
+            # price_scale_factor changes, which step up on every ex-dividend/split date.
+            if not buf or buf[-1][0] != bar_ord:
+                buf.append((bar_ord, ap))
+                dv_hist[sym].append(dv)
+            else:
+                buf[-1] = (bar_ord, ap)
+            seen_map[sym] = d_ord
+
+            if need_monthly and raw_px >= self.PRICE_FLOOR:
+                dvb = dv_hist[sym]
+                if dv >= self.COARSE_DV_PREFILTER or (len(dvb) >= 10 and float(np.median(dvb)) >= 1_500_000.0):
+                    coarse_candidates.append(sym)
+
+        # Update causal Breadth200 over latest PIT-eligible universe
+        if self.uses_dual_regime and self.last_eligible_symbols:
+            self.latest_breadth200 = self._compute_breadth200()
+
+        if not need_monthly:
             return Universe.UNCHANGED
 
-        filtered = [
-            x for x in coarse
-            if x.has_fundamental_data
-            and x.price >= self.MIN_PRICE
-            and x.dollar_volume >= self.MIN_DOLLAR_VOL
-        ]
-        filtered.sort(key=lambda x: x.dollar_volume, reverse=True)
-        return [x.symbol for x in filtered[:self.UNIVERSE_SIZE]]
+        return coarse_candidates
+
+    def _compute_breadth200(self) -> float:
+        above = 0
+        valid = 0
+        for s in self.last_eligible_symbols:
+            buf = self.px_hist.get(s)
+            if buf is None or len(buf) < 200:
+                continue
+            arr = [p for _, p in list(buf)[-200:]]
+            sma200 = sum(arr) / 200.0
+            if sma200 > 0:
+                valid += 1
+                if arr[-1] > sma200:
+                    above += 1
+        if valid < self.BREADTH_MIN_NAMES:
+            return np.nan
+        return float(above) / float(valid)
 
     def fine_selection(self, fine):
+        if self.is_warming_up:
+            return []
         month_key = (self.time.year, self.time.month)
-        if self.last_rebalance_month == month_key:
+        if self.last_rebalance_month == month_key or self.pending_rebalance is not None:
             return Universe.UNCHANGED
 
-        rows = {}
+        d_ord = self.time.date().toordinal()
+        now_dt = self.time
+        cap_filter = self.cfg["cap_filter"]
+
+        # Step 1: Filter to PIT US common stocks & extract raw Morningstar statements
+        candidates = []
+        need_bootstrap = []
         for f in fine:
-            mcap = float(f.market_cap or 0.0)
-            if mcap <= 0:
+            if not self._passes_us_common_filter(f):
+                continue
+            mcap = self._num(f.market_cap)
+            if not (np.isfinite(mcap) and mcap > 0.0):
+                continue
+            cap_tier = "small" if mcap < self.SMALL_CAP_MAX else ("mid" if mcap < self.LARGE_CAP_MIN else "large")
+            if cap_filter == "mid_large" and cap_tier == "small":
                 continue
 
-            sec_code = str(f.asset_classification.morningstar_sector_code)
-            val = f.valuation_ratios
-            prof = f.operation_ratios
-            bs = f.financial_statements.balance_sheet
-            inc = f.financial_statements.income_statement
-            cf = f.financial_statements.cash_flow_statement
-            er = f.earning_reports
+            sym = f.symbol
+            row = self._extract_fundamental_row(f, sym, mcap, cap_tier, d_ord, now_dt)
+            candidates.append(row)
 
-            ev_to_ebitda = self._pos(val.ev_to_ebitda)
-            fcf_yield = self._num(val.fcf_yield)
-            pe = self._pos(val.pe_ratio)
-            pb = self._pos(val.pb_ratio)
+            buf = self.px_hist.get(sym)
+            if buf is None or len(buf) < (self.MIN_HISTORY_BARS + 1):
+                need_bootstrap.append(sym)
 
-            roe = self._num(prof.roe.one_year)
-            roa = self._num(prof.roa.one_year)
-            roic = self._num(prof.roic.one_year)
-            gm = self._num(prof.gross_margin.one_year)
-            int_cov = self._num(prof.interest_coverage.one_year)
-            rev_g = self._num(prof.revenue_growth.one_year)
+        if len(candidates) < 50:
+            self.debug(f"Skip fine_selection {self.time.date()}: only {len(candidates)} US common candidates")
+            return Universe.UNCHANGED
 
-            lt_debt = self._num(bs.long_term_debt.twelve_months, 0.0)
-            st_debt = self._num(bs.current_debt_and_capital_lease_obligation.twelve_months, 0.0)
-            cash = self._num(bs.cash_and_cash_equivalents.twelve_months, 0.0)
-            net_debt = (lt_debt + st_debt) - cash
+        # Step 2: Bootstrap price/volume history ONLY for newly seen symbols (<253 bars)
+        if need_bootstrap:
+            self._bootstrap_price_history(need_bootstrap)
 
-            ebitda = self._num(inc.ebitda.twelve_months, 0.0)
-            net_inc = self._num(inc.net_income.twelve_months, np.nan)
-            ocf = self._num(cf.operating_cash_flow.twelve_months, np.nan)
-            assets = self._num(bs.total_assets.twelve_months, np.nan)
-            equity = self._num(bs.stockholders_equity.twelve_months, 0.0)
+        # Step 3: Attach causal price/liquidity features & enforce PIT eligibility rules
+        spy_lret_map = self.spy_lret_by_ord if self.cfg["defensive_factors"] else None
+        records = []
+        eligible_syms = set()
+        for row in candidates:
+            sym = row["symbol"]
+            buf = self.px_hist.get(sym)
+            dvb = self.dv_hist.get(sym)
+            if buf is None or len(buf) < self.MIN_HISTORY_BARS:
+                continue
 
-            shares = self._num(er.diluted_average_shares.twelve_months, 0.0)
-            shares_prev = self._num(er.diluted_average_shares.three_months, 0.0)
+            ords = [o for o, _ in buf]
+            closes = np.array([p for _, p in buf], dtype=float)
+            if not np.isfinite(closes[-1]) or closes[-1] <= 0.0:
+                continue
 
-            nd_ebitda = (net_debt / ebitda) if (np.isfinite(ebitda) and ebitda > 0) else (99.0 if net_debt > 0 else 0.0)
-            accruals = ((net_inc - ocf) / assets) if (np.isfinite(net_inc) and np.isfinite(ocf) and np.isfinite(assets) and assets > 0) else np.nan
-            dilution = (shares / shares_prev - 1.0) if (shares > 0 and shares_prev > 0) else 0.0
+            adv20 = float(np.median(list(dvb)[-20:])) if (dvb and len(dvb) >= 15) else row["dv_fallback"]
+            adv_floor = self.ADV_FLOOR_SMALL if row["cap_tier"] == "small" else self.ADV_FLOOR_MIDLARGE
+            if not (np.isfinite(adv20) and adv20 >= adv_floor):
+                continue
 
-            rows[f.symbol] = {
-                "symbol": f.symbol,
-                "ticker": f.symbol.value,
-                "sector": sec_code,
-                "mcap": mcap,
-                "cap_tier": "small" if mcap < self.SMALL_CAP_MAX else ("mid" if mcap < self.LARGE_CAP_MIN else "large"),
-                "ey": (1.0 / pe) if np.isfinite(pe) else np.nan,
-                "fcf_y": fcf_yield,
-                "ebit_ev": (1.0 / ev_to_ebitda) if np.isfinite(ev_to_ebitda) else np.nan,
-                "bp": (1.0 / pb) if np.isfinite(pb) else np.nan,
-                "roe": roe,
-                "roa": roa,
-                "roic": roic,
-                "gm": gm,
-                "accruals_neg": -accruals if np.isfinite(accruals) else np.nan,
-                "int_cov": int_cov,
-                "nd_ebitda": nd_ebitda,
-                "neg_equity": equity <= 0,
-                "ocf": ocf if np.isfinite(ocf) else 0.0,
-                "rev_g": rev_g,
-                "dilution": dilution,
-            }
+            eligible_syms.add(sym)
 
-        self.fundamental_cache = rows
-        selected = set(rows.keys()) | set(self.held_symbols)
+            # Exact Phase 1 price features (features/phase1_fundamentals.py)
+            n_px = len(closes)
+            if n_px >= 253 and closes[-253] > 0:
+                mom_12_1 = float(closes[-22] / closes[-253] - 1.0)
+            elif n_px >= 252 and closes[-252] > 0:
+                mom_12_1 = float(closes[-21] / closes[-252] - 1.0)
+            else:
+                mom_12_1 = np.nan
+
+            lr = np.diff(np.log(np.maximum(closes, 1e-12)))
+            vol_126 = float(np.std(lr[-126:], ddof=1) * math.sqrt(252.0)) if len(lr) >= 100 else np.nan
+            vol_63 = float(np.std(lr[-63:], ddof=1) * math.sqrt(252.0)) if len(lr) >= 50 else np.nan
+            peak_504 = float(np.max(closes))
+            dd_504 = float(closes[-1] / peak_504 - 1.0) if peak_504 > 0 else np.nan
+
+            ivol_126 = np.nan
+            if spy_lret_map is not None and len(lr) >= 100:
+                ivol_126 = self._compute_ivol_126(ords[-127:], lr[-126:], spy_lret_map, self.spy_log_rets)
+
+            row["adv20"] = adv20
+            row["mom_12_1"] = mom_12_1
+            row["vol_126"] = vol_126
+            row["vol_63"] = vol_63
+            row["dd_504"] = dd_504
+            row["ivol_126"] = ivol_126
+            records.append(row)
+
+        if eligible_syms:
+            self.last_eligible_symbols = eligible_syms
+            if self.uses_dual_regime:
+                self.latest_breadth200 = self._compute_breadth200()
+
+        if len(records) < 40:
+            self.debug(f"Skip fine_selection {self.time.date()}: only {len(records)} eligible records")
+            return Universe.UNCHANGED
+
+        # Step 4: Full V3 Phase 1 + Layer 1 Cross-Sectional Scoring & Weight Construction
+        base_w, adv_map, tier_map, p1_diag = self._score_and_construct_targets(records)
+        if base_w.empty:
+            self.debug(f"Skip fine_selection {self.time.date()}: empty target weights ({p1_diag})")
+            return Universe.UNCHANGED
+
+        # Cap-matched hedge composition from PIT cap tiers of target weights
+        w_large = float(sum(w for s, w in base_w.items() if tier_map.get(s) == "large"))
+        w_small = float(sum(w for s, w in base_w.items() if tier_map.get(s) == "small"))
+        w_mid = max(0.0, float(base_w.sum()) - w_large - w_small)
+        w_spy_cm = w_large + 0.5 * w_mid
+        w_iwm_cm = w_small + 0.5 * w_mid
+        n_l = sum(1 for s in base_w.index if tier_map.get(s) == "large")
+        n_m = sum(1 for s in base_w.index if tier_map.get(s) == "mid")
+        n_s = sum(1 for s in base_w.index if tier_map.get(s) == "small")
+
+        self.pending_rebalance = {
+            "month_key": month_key,
+            "base_w": {s: float(w) for s, w in base_w.items()},
+            "adv20": {s: float(adv_map.get(s, 0.0)) for s in base_w.index},
+            "w_spy_cm": w_spy_cm,
+            "w_iwm_cm": w_iwm_cm,
+            "n_eligible": len(records),
+            "p1_diag": p1_diag,
+            "cap_mix": f"{n_l}/{n_m}/{n_s}",
+        }
+
+        # Subscribe ONLY to target + currently invested long equities (fast cloud execution!)
+        invested_longs = {
+            kvp.key for kvp in self.portfolio
+            if kvp.value.invested and kvp.key not in self.reserved_symbols
+        }
+        selected = set(base_w.index) | invested_longs | self.held_target_symbols
         return list(selected)
 
-    @staticmethod
-    def _num(val, default: float = np.nan) -> float:
-        if val is None or isinstance(val, bool):
-            return default
-        if isinstance(val, (int, float, np.number)):
-            f = float(val)
-            return f if math.isfinite(f) else default
-        return default
+    def _passes_us_common_filter(self, f) -> bool:
+        try:
+            cr = f.company_reference
+            sr = f.security_reference
+            country = getattr(cr, "country_id", None)
+            if country and str(country).upper() not in ("USA", "US"):
+                return False
+            exch = getattr(cr, "primary_exchange_id", None)
+            if exch and str(exch).upper() not in self.US_EXCHANGES:
+                return False
+            sec_type = getattr(sr, "security_type", None)
+            if sec_type and str(sec_type) != "ST00000001":
+                return False
+            if getattr(sr, "is_depositary_receipt", False):
+                return False
+            is_primary = getattr(sr, "is_primary_share", True)
+            if is_primary is False:
+                return False
+        except Exception:
+            pass
+        return True
+
+    def _extract_fundamental_row(self, f, sym, mcap: float, cap_tier: str, d_ord: int, now_dt) -> dict:
+        ac = f.asset_classification
+        sec_code = self._int_code(getattr(ac, "morningstar_sector_code", None))
+        ind_code = self._int_code(getattr(ac, "morningstar_industry_group_code", None))
+
+        is_fin = (sec_code == self.fin_sector_code)
+        is_cyc = (sec_code in self.cyclical_sector_codes) or (ind_code in self.cyclical_ind_group_codes)
+
+        fs = f.financial_statements
+        inc = fs.income_statement
+        bs = fs.balance_sheet
+        cf = fs.cash_flow_statement
+        er = f.earning_reports
+        op = f.operation_ratios
+        val = getattr(f, "valuation_ratios", None)
+        cp = getattr(f, "company_profile", None)
+
+        # Track filing date for quarterly deduplication; only mark stale on dead filings (>420d old)
+        # (Morningstar period_ending_date.value often reflects annual 10-K FYE up to 365+ days old)
+        stale = False
+        period_end_ord = None
+        for dt_attr in ("file_date", "period_ending_date"):
+            dt_obj = getattr(fs, dt_attr, None)
+            if dt_obj is None:
+                continue
+            dt_val = None
+            for per in ("three_months", "value", "twelve_months"):
+                cand_dt = getattr(dt_obj, per, None)
+                if cand_dt is not None and hasattr(cand_dt, "year") and cand_dt.year >= 2000:
+                    dt_val = cand_dt
+                    break
+            if dt_val is None and hasattr(dt_obj, "year") and dt_obj.year >= 2000:
+                dt_val = dt_obj
+            if dt_val is not None:
+                dt_date = dt_val.date() if hasattr(dt_val, "date") else dt_val
+                if period_end_ord is None:
+                    period_end_ord = dt_date.toordinal()
+                if dt_attr == "file_date" and (now_dt.date() - dt_date).days > self.FUND_STALE_FILE_DAYS:
+                    stale = True
+                break
+
+        ttm_periods = ("twelve_months", "value")
+        bs_periods = ("value", "three_months", "twelve_months")
+
+        if stale:
+            ebit_ttm = ebitda_ttm = gp_ttm = ni_ttm = rev_ttm = int_exp = np.nan
+            ni_q = ocf_ttm = fcf_ttm = ta = equity = total_debt = cash_sti = np.nan
+            shares_dil = shares_basic = np.nan
+        else:
+            rev_ttm = self._stmt(inc, ("total_revenue", "operating_revenue"), ttm_periods, allow_zero=False)
+            ebit_ttm = self._stmt(inc, ("ebit", "operating_income", "total_operating_income_as_reported"), ttm_periods)
+            if not np.isfinite(ebit_ttm) and np.isfinite(rev_ttm):
+                op_m = self._stmt(op, ("operation_margin",), ("one_year", "value"))
+                if np.isfinite(op_m):
+                    ebit_ttm = rev_ttm * op_m
+
+            ebitda_ttm = self._stmt(inc, ("ebitda", "normalized_ebitda"), ttm_periods)
+            gp_ttm = self._stmt(inc, ("gross_profit",), ttm_periods)
+            if not np.isfinite(gp_ttm) and np.isfinite(rev_ttm):
+                cor = self._stmt(inc, ("cost_of_revenue",), ttm_periods)
+                if np.isfinite(cor):
+                    gp_ttm = rev_ttm - cor
+                else:
+                    gm_r = self._stmt(op, ("gross_margin",), ("one_year", "value"))
+                    if np.isfinite(gm_r):
+                        gp_ttm = rev_ttm * gm_r
+
+            ni_ttm = self._stmt(inc, ("net_income", "net_income_common_stockholders", "net_income_continuous_operations"), ttm_periods)
+            ni_q = self._stmt(inc, ("net_income",), ("three_months",))
+            int_exp_raw = self._stmt(inc, ("interest_expense", "interest_expense_non_operating"), ttm_periods)
+            int_exp = abs(int_exp_raw) if np.isfinite(int_exp_raw) else np.nan
+
+            ocf_ttm = self._stmt(cf, ("operating_cash_flow", "cash_flow_from_continuing_operating_activities"), ttm_periods)
+            fcf_ttm = self._stmt(cf, ("free_cash_flow",), ttm_periods)
+            if not np.isfinite(fcf_ttm) and np.isfinite(ocf_ttm):
+                capex = self._stmt(cf, ("capital_expenditure",), ttm_periods)
+                if np.isfinite(capex):
+                    fcf_ttm = ocf_ttm - abs(capex)
+
+            ta = self._stmt(bs, ("total_assets",), bs_periods, allow_zero=False)
+            equity = self._stmt(bs, ("stockholders_equity", "common_stock_equity", "total_equity_gross_minority_interest"), bs_periods, allow_zero=False)
+            total_debt = self._stmt(bs, ("total_debt",), bs_periods)
+            if not np.isfinite(total_debt):
+                ltd = self._stmt(bs, ("long_term_debt",), bs_periods)
+                std = self._stmt(bs, ("current_debt_and_capital_lease_obligation", "current_debt"), bs_periods)
+                if np.isfinite(ltd) or np.isfinite(std):
+                    total_debt = (ltd if np.isfinite(ltd) else 0.0) + (std if np.isfinite(std) else 0.0)
+            cash_sti = self._stmt(
+                bs,
+                ("cash_cash_equivalents_and_short_term_investments", "cash_and_cash_equivalents"),
+                bs_periods,
+            )
+
+            shares_dil = self._stmt(er, ("diluted_average_shares",), ("twelve_months", "three_months", "value"), allow_zero=False)
+            shares_basic = self._stmt(er, ("basic_average_shares",), ("twelve_months", "three_months", "value"), allow_zero=False)
+            if not (np.isfinite(shares_dil) and shares_dil > 0):
+                shares_dil = self._stmt(bs, ("ordinary_shares_number", "share_issued"), bs_periods, allow_zero=False)
+            if not (np.isfinite(shares_dil) and shares_dil > 0) and cp is not None:
+                shares_dil = self._num(getattr(cp, "shares_outstanding", None))
+                if not (np.isfinite(shares_dil) and shares_dil > 0):
+                    shares_dil = np.nan
+            if not (np.isfinite(shares_basic) and shares_basic > 0):
+                shares_basic = shares_dil
+
+        # Record PIT share count history & compute YoY fundamental dilution
+        dilution_yoy = self._update_and_get_dilution(sym, d_ord, shares_dil, shares_basic)
+
+        # Record deduplicated PIT quarterly fundamental history & compute history features
+        rev_g_yoy = self._stmt(op, ("revenue_growth",), ("one_year", "value"))
+        ebit_margin = (ebit_ttm / rev_ttm) if (np.isfinite(ebit_ttm) and np.isfinite(rev_ttm) and rev_ttm > 0) else np.nan
+        roa_ttm = (ni_ttm / ta) if (np.isfinite(ni_ttm) and np.isfinite(ta) and ta > 0) else np.nan
+        roa_q = (ni_q / ta) if (np.isfinite(ni_q) and np.isfinite(ta) and ta > 0) else np.nan
+        q_feats = self._update_quarter_history(
+            sym, d_ord, period_end_ord, ebit_ttm, rev_ttm, ebit_margin, roa_ttm, roa_q, rev_g_yoy
+        )
+
+        # Enterprise value & Value yields (exact features/phase1_fundamentals.py + Morningstar ratio fallbacks)
+        debt_0 = total_debt if np.isfinite(total_debt) else 0.0
+        cash_0 = cash_sti if np.isfinite(cash_sti) else 0.0
+        ev_raw = mcap + debt_0 - cash_0
+        ev = ev_raw if ev_raw > 0.05 * mcap else np.nan
+        if not np.isfinite(ev) and cp is not None:
+            cp_ev = self._num(getattr(cp, "enterprise_value", None))
+            if np.isfinite(cp_ev) and cp_ev > 0.05 * mcap:
+                ev = cp_ev
+
+        pe_r = self._pos(getattr(val, "pe_ratio", None)) if val is not None else np.nan
+        pb_r = self._pos(getattr(val, "pb_ratio", None)) if val is not None else np.nan
+        pcf_r = self._pos(getattr(val, "pcf_ratio", None)) if val is not None else np.nan
+        ev_ebitda_r = self._pos(getattr(val, "ev_to_ebitda", None)) if val is not None else np.nan
+        val_fcf_y = self._num(getattr(val, "fcf_yield", None)) if val is not None else np.nan
+        val_ey = self._num(getattr(val, "earning_yield", None)) if val is not None else np.nan
+
+        ep = (ni_ttm / mcap) if np.isfinite(ni_ttm) else (val_ey if np.isfinite(val_ey) else (1.0 / pe_r if np.isfinite(pe_r) else np.nan))
+        ey = ep if is_fin else ((ebit_ttm / ev) if (np.isfinite(ebit_ttm) and np.isfinite(ev)) else np.nan)
+        if not np.isfinite(ey):
+            if (not is_fin) and np.isfinite(ev_ebitda_r):
+                ey = 1.0 / ev_ebitda_r
+            elif np.isfinite(ep):
+                ey = ep
+
+        bp = (equity / mcap) if (np.isfinite(equity) and equity > 0) else (1.0 / pb_r if np.isfinite(pb_r) else np.nan)
+        fcf_y = ((fcf_ttm / mcap) if is_fin else (fcf_ttm / ev)) if (np.isfinite(fcf_ttm) and (is_fin or np.isfinite(ev))) else np.nan
+        if not np.isfinite(fcf_y) and np.isfinite(val_fcf_y):
+            fcf_y = val_fcf_y
+        ocf_y = (ocf_ttm / mcap) if np.isfinite(ocf_ttm) else (1.0 / pcf_r if np.isfinite(pcf_r) else np.nan)
+
+        # Quality ratios (V3 clean_quality: GPA, ROE, ROA, CFOA, -dilution + Morningstar ratio fallbacks)
+        ta_pos = ta if (np.isfinite(ta) and ta > 0) else np.nan
+        gpa = np.nan if is_fin else ((gp_ttm / ta_pos) if (np.isfinite(gp_ttm) and np.isfinite(ta_pos)) else np.nan)
+        neg_equity = bool(np.isfinite(equity) and equity < 0.0)
+        roe = (ni_ttm / equity) if (np.isfinite(ni_ttm) and np.isfinite(equity) and equity > 0.0) else np.nan
+        if not np.isfinite(roe) and not neg_equity:
+            roe = self._stmt(op, ("roe",), ("one_year", "value"))
+        roa = (ni_ttm / ta_pos) if (np.isfinite(ni_ttm) and np.isfinite(ta_pos)) else self._stmt(op, ("roa",), ("one_year", "value"))
+        cfoa = (ocf_ttm / ta_pos) if (np.isfinite(ocf_ttm) and np.isfinite(ta_pos)) else (
+            (ocf_y * mcap / ta_pos) if (np.isfinite(ocf_y) and np.isfinite(ta_pos)) else np.nan
+        )
+
+        # Small-cap leverage / coverage ratios
+        int_cov = (ebit_ttm / int_exp) if (np.isfinite(ebit_ttm) and np.isfinite(int_exp) and int_exp > 0) else self._stmt(op, ("interest_coverage",), ("one_year", "value"))
+        net_debt = debt_0 - cash_0
+        nd_ebitda = (net_debt / ebitda_ttm) if (np.isfinite(ebitda_ttm) and ebitda_ttm > 0) else np.nan
+
+        # Operating leverage components
+        fcb = ((gp_ttm - ebit_ttm) / ta_pos) if (np.isfinite(gp_ttm) and np.isfinite(ebit_ttm) and np.isfinite(ta_pos)) else np.nan
+        if np.isfinite(ebit_ttm) and ebit_ttm <= 0:
+            gp_to_ebit = math.log1p(50.0)
+        elif np.isfinite(gp_ttm) and np.isfinite(ebit_ttm):
+            gp_to_ebit = math.log1p(float(np.clip(gp_ttm / max(ebit_ttm, 1e3), 0.0, 50.0)))
+        else:
+            gp_to_ebit = np.nan
+
+        return {
+            "symbol": sym,
+            "ticker": sym.value,
+            "sector": str(sec_code),
+            "is_fin": is_fin,
+            "is_cyc": is_cyc,
+            "mcap": mcap,
+            "cap_tier": cap_tier,
+            "dv_fallback": float(f.dollar_volume or 0.0),
+            "ey": ey,
+            "ep": ep,
+            "bp": bp,
+            "fcf_yield": fcf_y,
+            "ocf_yield": ocf_y,
+            "gpa": gpa,
+            "roe": roe,
+            "roa": roa,
+            "cfoa": cfoa,
+            "neg_dilution": (-dilution_yoy) if np.isfinite(dilution_yoy) else np.nan,
+            "dilution_yoy": dilution_yoy,
+            "neg_equity": neg_equity,
+            "equity_valid": bool(np.isfinite(equity)),
+            "ocf_ttm": ocf_ttm,
+            "debt": debt_0,
+            "net_debt": net_debt,
+            "int_exp": int_exp if np.isfinite(int_exp) else 0.0,
+            "int_cov": int_cov,
+            "ebitda_ttm": ebitda_ttm,
+            "netdebt_ebitda": nd_ebitda,
+            "ebit_margin": ebit_margin,
+            "roa_ttm": roa_ttm,
+            "own_margin_pct": q_feats["own_margin_pct"],
+            "own_roa_pct": q_feats["own_roa_pct"],
+            "rev_growth_chg": q_feats["rev_growth_chg"],
+            "margin_mom": q_feats["margin_mom"],
+            "fixed_cost_burden": fcb,
+            "gp_to_ebit": gp_to_ebit,
+            "dol_slope": q_feats["dol_slope"],
+            "roa_vol_8q": q_feats["roa_vol_8q"],
+        }
+
+    def _update_and_get_dilution(self, sym, d_ord: int, sh_dil: float, sh_bas: float) -> float:
+        hist = self.share_hist.get(sym)
+        if hist is None:
+            hist = deque(maxlen=24)
+            self.share_hist[sym] = hist
+
+        prev_d, prev_b = np.nan, np.nan
+        best_dist = 9999
+        for o, sd, sb in hist:
+            age = d_ord - o
+            if 300 <= age <= 430:
+                dist = abs(age - 365)
+                if dist < best_dist:
+                    best_dist = dist
+                    prev_d, prev_b = sd, sb
+
+        if (np.isfinite(sh_dil) and sh_dil > 0) or (np.isfinite(sh_bas) and sh_bas > 0):
+            if not hist or (d_ord - hist[-1][0]) >= 20:
+                hist.append((d_ord, sh_dil, sh_bas))
+
+        dil = np.nan
+        if np.isfinite(sh_dil) and sh_dil > 0 and np.isfinite(prev_d) and prev_d > 0:
+            dil = sh_dil / prev_d - 1.0
+        elif np.isfinite(sh_bas) and sh_bas > 0 and np.isfinite(prev_b) and prev_b > 0:
+            dil = sh_bas / prev_b - 1.0
+        if np.isfinite(dil):
+            return float(np.clip(dil, -0.5, 2.0))
+        return np.nan
+
+    def _update_quarter_history(
+        self, sym, d_ord: int, period_end_ord, ebit_ttm: float, rev_ttm: float,
+        ebit_margin: float, roa_ttm: float, roa_q: float, rev_g_yoy: float
+    ) -> dict:
+        qh = self.q_hist.get(sym)
+        if qh is None:
+            qh = deque(maxlen=16)
+            self.q_hist[sym] = qh
+
+        is_new_q = False
+        if not qh:
+            is_new_q = True
+        else:
+            last = qh[-1]
+            if period_end_ord is not None and last["pe"] is not None:
+                is_new_q = period_end_ord > last["pe"]
+            else:
+                changed = (
+                    (np.isfinite(rev_ttm) and np.isfinite(last["rev"]) and abs(rev_ttm - last["rev"]) > 1e-4 * max(abs(last["rev"]), 1.0))
+                    or (np.isfinite(ebit_ttm) and np.isfinite(last["ebit"]) and abs(ebit_ttm - last["ebit"]) > 1e-4 * max(abs(last["ebit"]), 1.0))
+                )
+                is_new_q = changed and ((d_ord - last["ord"]) >= 60)
+                if (d_ord - last["ord"]) >= 95:
+                    is_new_q = True
+
+        if is_new_q and (np.isfinite(ebit_margin) or np.isfinite(roa_ttm) or np.isfinite(rev_ttm)):
+            qh.append({
+                "ord": d_ord, "pe": period_end_ord, "ebit": ebit_ttm, "rev": rev_ttm,
+                "em": ebit_margin, "roa": roa_ttm, "roa_q": roa_q, "rg": rev_g_yoy,
+            })
+
+        out = {
+            "own_margin_pct": np.nan, "own_roa_pct": np.nan,
+            "rev_growth_chg": np.nan, "margin_mom": np.nan,
+            "dol_slope": np.nan, "roa_vol_8q": np.nan,
+        }
+        if not qh:
+            return out
+
+        ems = [q["em"] for q in qh if np.isfinite(q["em"])]
+        if len(ems) >= 8 and np.isfinite(ebit_margin):
+            out["own_margin_pct"] = float(np.mean([v < ebit_margin for v in ems[:-1]])) if len(ems) > 1 else np.nan
+        roas = [q["roa"] for q in qh if np.isfinite(q["roa"])]
+        if len(roas) >= 8 and np.isfinite(roa_ttm):
+            out["own_roa_pct"] = float(np.mean([v < roa_ttm for v in roas[:-1]])) if len(roas) > 1 else np.nan
+
+        if len(qh) >= 2:
+            prev = qh[-2]
+            if np.isfinite(rev_g_yoy) and np.isfinite(prev["rg"]):
+                out["rev_growth_chg"] = rev_g_yoy - prev["rg"]
+            if np.isfinite(ebit_margin) and np.isfinite(prev["em"]):
+                out["margin_mom"] = ebit_margin - prev["em"]
+
+        # Empirical DOL over up to 12 quarters (min 8)
+        dE_list, dR_list = [], []
+        q_list = list(qh)
+        for i in range(1, len(q_list)):
+            e0, e1 = q_list[i - 1]["ebit"], q_list[i]["ebit"]
+            r0, r1 = q_list[i - 1]["rev"], q_list[i]["rev"]
+            if np.isfinite(e0) and np.isfinite(e1) and np.isfinite(r0) and np.isfinite(r1):
+                de = float(np.clip((e1 - e0) / max(abs(e0), 1e-9), -2.0, 2.0))
+                dr = float(np.clip((r1 - r0) / max(abs(r0), 1e-9), -1.0, 1.0))
+                dE_list.append(de)
+                dR_list.append(dr)
+        if len(dE_list) >= 8:
+            de_arr = np.array(dE_list[-12:], dtype=float)
+            dr_arr = np.array(dR_list[-12:], dtype=float)
+            vr = float(np.var(dr_arr))
+            if vr > 1e-6:
+                cov = float(np.mean(de_arr * dr_arr) - np.mean(de_arr) * np.mean(dr_arr))
+                out["dol_slope"] = float(np.clip(cov / vr, -20.0, 20.0))
+
+        rq = [q["roa_q"] for q in q_list[-8:] if np.isfinite(q["roa_q"])]
+        if len(rq) >= 6:
+            out["roa_vol_8q"] = float(np.std(rq, ddof=1))
+
+        return out
+
+    def _bootstrap_price_history(self, symbols: list) -> None:
+        """Batch-seed adjusted daily close & dollar-volume history for newly seen symbols."""
+        for i in range(0, len(symbols), self.BOOTSTRAP_CHUNK):
+            chunk = symbols[i:i + self.BOOTSTRAP_CHUNK]
+            try:
+                hist = self.history(
+                    chunk, self.BOOTSTRAP_BARS, Resolution.DAILY,
+                    data_normalization_mode=DataNormalizationMode.ADJUSTED,
+                )
+            except TypeError:
+                hist = self.history(chunk, self.BOOTSTRAP_BARS, Resolution.DAILY)
+            except Exception as e:
+                self.debug(f"Bootstrap history error on chunk {i}: {e}")
+                continue
+            if hist is None or hist.empty:
+                continue
+
+            sym_set = set(chunk)
+            sym_by_id = {str(s.id): s for s in chunk}
+            sym_by_val = {s.value: s for s in chunk}
+
+            for sym_key, df_s in hist.groupby(level=0):
+                s = sym_key if sym_key in sym_set else (sym_by_id.get(str(sym_key)) or sym_by_val.get(str(sym_key)))
+                if s is None or "close" not in df_s.columns:
+                    continue
+                closes = df_s["close"].to_numpy(dtype=float)
+                vols = df_s["volume"].to_numpy(dtype=float) if "volume" in df_s.columns else np.zeros(len(closes))
+                times = df_s.index.get_level_values(-1)
+                pbuf = deque(maxlen=505)
+                dbuf = deque(maxlen=25)
+                for ts, px, vol in zip(times, closes, vols):
+                    if np.isfinite(px) and px > 0.0:
+                        t_ord = ts.date().toordinal() if hasattr(ts, "date") else pd.Timestamp(ts).date().toordinal()
+                        pbuf.append((t_ord, float(px)))
+                        dv = float(px * vol) if (np.isfinite(vol) and vol >= 0.0) else 0.0
+                        dbuf.append(dv)
+                if pbuf:
+                    self.px_hist[s] = pbuf
+                    if dbuf:
+                        self.dv_hist[s] = dbuf
+                    self.last_seen_ord[s] = pbuf[-1][0]
 
     @staticmethod
-    def _pos(val) -> float:
-        f = ProjectTridentV2._num(val, np.nan)
-        return f if (np.isfinite(f) and f > 0) else np.nan
+    def _compute_ivol_126(ords: list, lr: np.ndarray, spy_lret_map: dict, spy_log_rets: list) -> float:
+        xs, ms = [], []
+        # lr[k] corresponds to return ending at ords[k + 1]
+        for k in range(len(lr)):
+            m_ret = spy_lret_map.get(ords[k + 1])
+            if m_ret is None:
+                m_ret = spy_lret_map.get(ords[k + 1] - 1)
+            x_ret = lr[k]
+            if m_ret is not None and np.isfinite(m_ret) and np.isfinite(x_ret):
+                xs.append(x_ret)
+                ms.append(m_ret)
+        if len(xs) < 100:
+            # Fallback to direct trailing-session alignment if timestamp conventions differ
+            n = min(len(lr), len(spy_log_rets))
+            if n < 100:
+                return np.nan
+            xa = np.asarray(lr[-n:], dtype=float)
+            ma = np.asarray(spy_log_rets[-n:], dtype=float)
+            ok = np.isfinite(xa) & np.isfinite(ma)
+            if int(ok.sum()) < 100:
+                return np.nan
+            xa, ma = xa[ok], ma[ok]
+        else:
+            xa = np.array(xs, dtype=float)
+            ma = np.array(ms, dtype=float)
+        vm = float(np.var(ma))
+        if vm <= 1e-12:
+            return np.nan
+        vx = float(np.var(xa))
+        cxm = float(np.mean((xa - xa.mean()) * (ma - ma.mean())))
+        iv = max(0.0, vx - (cxm * cxm) / vm)
+        return float(math.sqrt(252.0 * iv))
 
+    # ------------------------------------------------------------------
+    # Exact V3 Phase 1 + Layer 1 Cross-Sectional Scoring & Capping
+    # ------------------------------------------------------------------
+    def _score_and_construct_targets(self, records: list):
+        df = pd.DataFrame(records)
+
+        # 1. Value composite (4 metrics, min 3 valid, 50% sector / 50% universe)
+        vcols = ["ey", "bp", "fcf_yield", "ocf_yield"]
+        vzs = [self._blended_z(df, c) for c in vcols]
+        vmat = pd.concat(vzs, axis=1)
+        df["value_z"] = vmat.mean(axis=1).where(vmat.notna().sum(axis=1) >= self.MIN_VALUE_METRICS)
+
+        # 2. V3 Clean Quality composite (5 metrics: GPA, ROE, ROA, CFOA, -Dilution; min 3 valid)
+        gpa_z = self._blended_z(df, "gpa")
+        roe_z = self._blended_z(df, "roe")
+        roe_z = roe_z.mask(df["neg_equity"] & df["equity_valid"], self.NEG_EQUITY_ROE_Z)
+        roa_z = self._blended_z(df, "roa")
+        cfoa_z = self._blended_z(df, "cfoa")
+        ndil_z = self._blended_z(df, "neg_dilution")
+        qmat = pd.concat([gpa_z, roe_z, roa_z, cfoa_z, ndil_z], axis=1)
+        df["quality_z"] = qmat.mean(axis=1).where(qmat.notna().sum(axis=1) >= self.MIN_QUALITY_METRICS_V3)
+
+        df["vq_score_raw"] = 0.5 * df["value_z"] + 0.5 * df["quality_z"]
+
+        # 3. 2-Tier Small-Cap Anti-Junk Screen (Phase1Params.v3)
+        is_small = df["cap_tier"] == "small"
+        neg_both = (df["gpa"] < 0) & (df["ocf_ttm"] < 0)
+        hard_junk = (
+            df["neg_equity"]
+            | (df["dd_504"] < self.SC_DD_MIN).fillna(False)
+            | (df["dilution_yoy"] > self.SC_DILUTION_MAX).fillna(False)
+            | neg_both.fillna(False)
+        )
+        small_cap_pass = (~hard_junk) | (~is_small)
+
+        low_qual = ~(df["quality_z"] >= self.SC_QUALITY_MIN)
+        weak_cov = (df["debt"] > 0) & (df["int_exp"] > 0) & (df["int_cov"] < self.SC_INT_COV_MIN).fillna(False)
+        over_lev = (df["net_debt"] > 0) & (
+            (df["netdebt_ebitda"] > self.SC_NETDEBT_EBITDA_MAX).fillna(False)
+            | (df["ebitda_ttm"] <= 0).fillna(False)
+        )
+        soft_cnt = low_qual.astype(float) + weak_cov.astype(float) + over_lev.astype(float)
+        sc_soft_pen = pd.Series(
+            np.where(is_small, np.minimum(self.SC_SOFT_STEP * soft_cnt, self.SC_SOFT_CAP), 0.0),
+            index=df.index,
+        )
+
+        # 4. Soft Peak-Cycle Cyclical Penalty (exact Phase1Params.v3)
+        decel = (df["rev_growth_chg"] < 0).fillna(False) | (df["margin_mom"] < 0).fillna(False)
+        ep_pct = df["ep"].rank(pct=True)
+        bp_pct = df["bp"].rank(pct=True)
+        peak_b = (ep_pct >= 2.0 / 3.0) & (bp_pct <= 1.0 / 3.0)
+        peak_score = (
+            np.fmax(df["own_margin_pct"].fillna(0.0), df["own_roa_pct"].fillna(0.0)) * decel.astype(float)
+            + 0.5 * peak_b.astype(float)
+        ) * df["is_cyc"].astype(float)
+        peak_pen = self.PEAK_PEN_W * peak_score.clip(0.0, 1.5)
+
+        # 5. Soft High Operating Leverage Penalty (exact Phase1Params.v3)
+        ol_cols = []
+        for c in ("fixed_cost_burden", "gp_to_ebit", "dol_slope", "roa_vol_8q"):
+            ol_cols.append(self._zscore_winsor(df[c]))
+        ol_mat = pd.concat(ol_cols, axis=1)
+        op_lev_z = ol_mat.mean(axis=1).where(ol_mat.notna().sum(axis=1) >= 2)
+        oplev_pen = self.OPLEV_PEN_W * op_lev_z.fillna(0.0).clip(0.0, 3.0)
+
+        df["vq_score"] = df["vq_score_raw"] - sc_soft_pen - peak_pen - oplev_pen
+
+        # 6. Momentum & Low-Vol Factors (standard vs defensive def60)
+        if self.cfg["defensive_factors"]:
+            df["neg_log_ivol"] = -np.log(df["ivol_126"].where(df["ivol_126"] > 0))
+            df["mom_sharpe"] = df["mom_12_1"] / df["vol_126"].clip(lower=0.10)
+            df["mom_factor"] = self._blended_z(df, "mom_sharpe")
+            df["lv_factor"] = self._blended_z(df, "neg_log_ivol")
+        else:
+            df["mom_factor"] = self._zscore_winsor(df["mom_12_1"]).clip(-4.0, 4.0)
+            df["lv_factor"] = self._zscore_winsor(-df["vol_126"]).clip(-4.0, 4.0)
+
+        # 7. Phase 1 Pass Filter (V3: fallen_hard=False, never drops fallen-growth!)
+        val_ok = df["value_z"].notna()
+        qual_ok = df["quality_z"].notna()
+        p1_pass = val_ok & qual_ok & small_cap_pass
+        c = df[p1_pass].copy()
+        n_p1_pass = len(c)
+        p1_diag = (
+            f"p1={n_p1_pass}(v={int(val_ok.sum())},q={int(qual_ok.sum())},sc={int(small_cap_pass.sum())},"
+            f"ey={int(df['ey'].notna().sum())},bp={int(df['bp'].notna().sum())},"
+            f"fcf={int(df['fcf_yield'].notna().sum())},ocf={int(df['ocf_yield'].notna().sum())},"
+            f"gpa={int(df['gpa'].notna().sum())},cfoa={int(df['cfoa'].notna().sum())})"
+        )
+        if n_p1_pass < 20:
+            return pd.Series(dtype=float), {}, {}, p1_diag
+
+        # 8. Static V3 Factor Composite (0.45 VQ + 0.40 Mom + 0.15 LowVol)
+        vq_z = self._plain_z(c["vq_score"])
+        mom_z = self._plain_z(c["mom_factor"].fillna(0.0))
+        lv_z = self._plain_z(c["lv_factor"].fillna(0.0))
+        c["phase2_score"] = self.W_VQ * vq_z + self.W_MOM * mom_z + self.W_LOWVOL * lv_z
+
+        # 9. Shortlist + Optional Phase 3 Gemini Veto & Sentiment (weight=0.25 on sentiment_score)
+        sl = c.sort_values(["phase2_score", "ticker"], ascending=[False, True]).head(self.cfg["shortlist"]).copy()
+        if self.enable_llm:
+            sl = self._apply_gemini_veto_sentiment(sl)
+        score_col = "final_score" if "final_score" in sl.columns else "phase2_score"
+        sl = sl.sort_values([score_col, "ticker"], ascending=[False, True]).reset_index(drop=True)
+        if sl.empty:
+            return pd.Series(dtype=float), {}, {}, n_p1_pass
+
+        # 10. Turnover-Buffered Top-N Selection (V3 core: N=50 / buf=150; def60: N=60 / buf=180)
+        top_n = self.cfg["top_n"]
+        buf_rank = self.cfg["buffer_rank"]
+        ranked_syms = sl["symbol"].tolist()
+        rank_map = {s: idx + 1 for idx, s in enumerate(ranked_syms)}
+        keep = [
+            s for s in ranked_syms
+            if s in self.held_target_symbols and rank_map[s] <= buf_rank
+        ][:top_n]
+        keep_set = set(keep)
+        for s in ranked_syms:
+            if len(keep) >= top_n:
+                break
+            if s not in keep_set:
+                keep.append(s)
+                keep_set.add(s)
+
+        sli = sl.set_index("symbol").loc[keep]
+
+        # 11. V3 Prior-Close Vol Weighting (vol_63 -> vol_126 -> 0.35, clip 0.12-1.50)
+        v = sli["vol_63"].fillna(sli["vol_126"]).fillna(0.35).clip(0.12, 1.50)
+        if self.cfg["weighting"] == "sqrt_inv_vol":
+            raw_w = 1.0 / np.sqrt(v)
+        elif self.cfg["weighting"] == "inv_vol":
+            raw_w = 1.0 / v
+        else:
+            raw_w = pd.Series(1.0, index=sli.index, dtype=float)
+
+        # 12. Iterative Single-Name (5%/3%) & Sector (25%) Capping at gross=1.0
+        base_w = self._cap_weights(raw_w, sli["cap_tier"], sli["sector"], gross=1.0)
+        adv_map = sli["adv20"].to_dict()
+        tier_map = sli["cap_tier"].to_dict()
+        return base_w, adv_map, tier_map, p1_diag
+
+    # ------------------------------------------------------------------
+    # Optional Phase 3 Gemini Flash-Lite Scoring (V3: sentiment_score * 0.25)
+    # ------------------------------------------------------------------
     def on_securities_changed(self, changes) -> None:
         if self.enable_llm:
             for sec in changes.added_securities:
-                if sec.symbol != self.spy and sec.symbol not in self.news_symbols:
+                if sec.symbol not in self.reserved_symbols and sec.symbol not in self.news_symbols:
                     try:
                         self.news_symbols[sec.symbol] = self.add_data(TiingoNews, sec.symbol).symbol
                     except Exception:
                         pass
 
-    # ------------------------------------------------------------------
-    # Causal Regime & GARCH(1,1) Vol Forecaster (SPY, t-1 close)
-    # ------------------------------------------------------------------
-    def on_data(self, slice: Slice) -> None:
-        if slice.bars.contains_key(self.spy):
-            bar = slice.bars[self.spy]
-            close = float(bar.close)
-            if len(self.spy_closes) >= 1:
-                r = close / self.spy_closes[-1] - 1.0
-                # GARCH(1,1) causal update: omega=2e-6, alpha=0.08, beta=0.90
-                self.garch_var = max(1e-8, 2e-6 + 0.08 * (r ** 2) + 0.90 * self.garch_var)
-            self.spy_closes.append(close)
-
-    def _regime_probs_and_vol(self):
-        if len(self.spy_closes) < 210:
-            return {"bull": 1.0, "chop": 0.0, "bear": 0.0}, "bull", 0.16
-        arr = np.array(self.spy_closes, dtype=float)
-        vol_fc = float(np.sqrt(self.garch_var * 252.0))
-        ret_63 = arr[-1] / arr[-64] - 1.0
-        sma_200 = arr[-200:].mean()
-        trend = arr[-1] / sma_200 - 1.0
-        dd_252 = arr[-1] / arr[-252:].max() - 1.0 if len(arr) >= 252 else arr[-1] / arr.max() - 1.0
-
-        # Smooth 3-state softmax proxy calibrated to continuous CJM3 (Bull / Chop / Bear)
-        s_bull = 2.5 * ret_63 + 3.0 * trend - 4.0 * max(0.0, vol_fc - 0.18)
-        s_bear = -3.0 * ret_63 - 3.5 * trend - 3.0 * dd_252 + 5.0 * max(0.0, vol_fc - 0.22)
-        s_chop = 0.2 - 0.5 * abs(s_bull - s_bear)
-
-        exps = np.exp(np.clip([s_bull, s_chop, s_bear], -15.0, 15.0))
-        probs = exps / exps.sum()
-        p = {"bull": float(probs[0]), "chop": float(probs[1]), "bear": float(probs[2])}
-        state = max(p.items(), key=lambda kv: kv[1])[0]
-        return p, state, vol_fc
-
-    def _target_scale(self, p, vol_fc: float) -> float:
-        reg_mult = sum(p[k] * self.REGIME_MULT[k] for k in ("bull", "chop", "bear"))
-        raw = (self.SIGMA_TARGET / max(vol_fc, 0.05)) * reg_mult
-        return float(np.clip(raw, self.L_MIN, self.L_MAX))
-
-    # ------------------------------------------------------------------
-    # Daily Crisis Brake + Monthly Rebalance Execution
-    # ------------------------------------------------------------------
-    def daily_check_and_rebalance(self) -> None:
-        if self.is_warming_up:
-            return
-        if len(self.spy_closes) < 210:
-            if not self._logged_spy_wait:
-                self.debug(f"Waiting for SPY history: {len(self.spy_closes)}/210 bars at {self.time.date()}")
-                self._logged_spy_wait = True
-            return
-
-        p, state, vol_fc = self._regime_probs_and_vol()
-        target_scale = self._target_scale(p, vol_fc)
-        month_key = (self.time.year, self.time.month)
-
-        if self.last_rebalance_month != month_key:
-            if self._rebalance_monthly(p, target_scale):
-                self.last_rebalance_month = month_key
-                self.held_scale = target_scale
-            return
-
-        # Intra-month emergency crisis circuit breaker (ScaleParams.v2)
-        emergency = (
-            abs(target_scale - self.held_scale) >= self.CRISIS_JUMP
-            or (vol_fc >= self.CRISIS_VOL and target_scale < self.held_scale - 0.05)
-        )
-        if emergency:
-            self.held_scale = target_scale
-            self._rescale_existing_positions(self.held_scale)
-
-    def _rescale_existing_positions(self, new_scale: float) -> None:
-        invested = [kvp.key for kvp in self.portfolio if kvp.value.invested and kvp.key != self.spy]
-        if not invested:
-            return
-        cur_gross = sum(abs(self.portfolio[s].holdings_value) for s in invested) / max(self.portfolio.total_portfolio_value, 1.0)
-        if cur_gross <= 1e-6:
-            return
-        ratio = new_scale / cur_gross
-        for s in invested:
-            cur_w = self.portfolio[s].holdings_value / self.portfolio.total_portfolio_value
-            self.set_holdings(s, cur_w * ratio)
-
-    # ------------------------------------------------------------------
-    # Phase 1 + Phase 2 + Phase 3 Cross-Sectional Monthly Rebalance
-    # ------------------------------------------------------------------
-    def _rebalance_monthly(self, probs, scale: float) -> bool:
-        if not self.fundamental_cache:
-            if not self._logged_empty_cache:
-                self.debug(f"Skip rebalance {self.time.date()}: fundamental_cache is empty")
-                self._logged_empty_cache = True
-            return False
-        symbols = [s for s in self.fundamental_cache if self.securities.contains_key(s) and self.securities[s].has_data]
-        if len(symbols) < 40:
-            if not self._logged_no_data:
-                self.debug(f"Skip rebalance {self.time.date()}: only {len(symbols)}/{len(self.fundamental_cache)} symbols have data")
-                self._logged_no_data = True
-            return False
-
-        hist = self.history(symbols, 260, Resolution.DAILY)
-        if hist.empty:
-            self.debug(f"Skip rebalance {self.time.date()}: history() returned empty for {len(symbols)} symbols")
-            return False
-
-        sym_by_id = {str(s.id): s for s in symbols}
-        sym_by_val = {s.value: s for s in symbols}
-        records = []
-        for sym_key, df_s in hist.groupby(level=0):
-            s = sym_key if sym_key in self.fundamental_cache else (sym_by_id.get(str(sym_key)) or sym_by_val.get(str(sym_key)))
-            if s is None or len(df_s) < 252:
-                continue
-            closes = df_s["close"].to_numpy(dtype=float)
-            vols = df_s["volume"].to_numpy(dtype=float)
-            if not np.isfinite(closes[-1]) or closes[-1] <= 0:
-                continue
-
-            mom_12_1 = closes[-21] / closes[-252] - 1.0 if closes[-252] > 0 else np.nan
-            rets = np.diff(closes[-64:]) / closes[-64:-1]
-            low_vol = -float(np.std(rets) * np.sqrt(252.0)) if len(rets) >= 20 else np.nan
-            dd_504 = closes[-1] / np.max(closes) - 1.0
-            adv20 = float(np.median(closes[-20:] * vols[-20:]))
-
-            row = dict(self.fundamental_cache[s])
-            row.update({"mom_12_1": mom_12_1, "low_vol": low_vol, "dd_504": dd_504, "adv20": adv20})
-            records.append(row)
-
-        if len(records) < 40:
-            self.debug(f"Skip rebalance {self.time.date()}: only {len(records)} records with >=252d history (hist rows={len(hist)})")
-            return False
-
-        df = pd.DataFrame(records)
-        df["value_z"] = self._composite_z(df, ["ey", "fcf_y", "ebit_ev", "bp"], min_valid=2)
-        df["quality_z"] = self._composite_z(df, ["roe", "roa", "roic", "gm", "accruals_neg"], min_valid=3)
-        df = df[df["value_z"].notna() & df["quality_z"].notna()].copy()
-        if len(df) < 20:
-            return False
-
-        df["vq_raw"] = 0.5 * df["value_z"] + 0.5 * df["quality_z"]
-        df["mom_z"] = self._zscore(df["mom_12_1"])
-        df["lv_z"] = self._zscore(df["low_vol"])
-
-        # Phase 1 v2 2-tier small-cap screen & soft penalties
-        is_small = df["cap_tier"] == "small"
-        hard_fail = is_small & (
-            df["neg_equity"]
-            | (df["dd_504"] < self.SC_DD_MIN)
-            | (df["dilution"] > self.SC_DILUTION_MAX)
-            | ((df["gm"] < 0) & (df["ocf"] < 0))
-        )
-        df = df[~hard_fail].copy()
-
-        sc_flags = (
-            (df["quality_z"] < 0).astype(int)
-            + (df["int_cov"].fillna(99.0) < self.SC_INT_COV_MIN).astype(int)
-            + (df["nd_ebitda"].fillna(0.0) > self.SC_NETDEBT_EBITDA_MAX).astype(int)
-        )
-        sc_pen = pd.Series(
-            np.where(df["cap_tier"] == "small", np.minimum(sc_flags * self.SC_SOFT_STEP, self.SC_SOFT_CAP), 0.0),
-            index=df.index,
-        )
-        peak_pen = self.PEAK_PEN_W * np.clip(self._zscore(df["gm"]).fillna(0.0), 0.0, 1.5)
-        oplev_pen = self.OPLEV_PEN_W * np.clip(self._zscore(df["nd_ebitda"]).fillna(0.0), 0.0, 3.0)
-        df["vq_score"] = df["vq_raw"] - sc_pen - peak_pen - oplev_pen
-
-        # Hard fallen-growth cooling gate
-        fallen = (df["dd_504"] < self.FALLEN_DD) & (df["mom_z"] < -0.5)
-        df = df[~fallen].copy()
-        if df.empty:
-            return False
-
-        # Phase 2 v2 Regime-Tilted Factor Score
-        w_f = np.zeros(3)
-        for k in ("bull", "chop", "bear"):
-            w_f += probs[k] * np.array(self.TILTS_V2[k])
-        df["phase2_score"] = (
-            w_f[0] * self._zscore(df["vq_score"]).fillna(0.0)
-            + w_f[1] * df["mom_z"].fillna(0.0)
-            + w_f[2] * df["lv_z"].fillna(0.0)
-        )
-
-        # Phase 3 Shortlist + Optional Gemini Flash-Lite Trap Veto & Sentiment Tilt
-        sl = df.sort_values(["phase2_score", "ticker"], ascending=[False, True]).head(self.SHORTLIST_N).copy()
-        if self.enable_llm:
-            sl = self._apply_gemini_veto_sentiment(sl)
-
-        # Turnover-buffered Top-40 Selection
-        score_col = "final_score" if "final_score" in sl.columns else "phase2_score"
-        sl = sl.sort_values([score_col, "ticker"], ascending=[False, True]).reset_index(drop=True)
-        sl["rank"] = np.arange(1, len(sl) + 1)
-        keep_syms = {
-            sym for sym, rnk in zip(sl["symbol"].tolist(), sl["rank"].tolist())
-            if sym in self.held_symbols and int(rnk) <= self.BUFFER_RANK
-        }
-        if len(keep_syms) > self.TOP_N:
-            keep_syms = set(list(keep_syms)[:self.TOP_N])
-        for sym in sl["symbol"].tolist():
-            if len(keep_syms) >= self.TOP_N:
-                break
-            keep_syms.add(sym)
-
-        sel = sl[sl["symbol"].isin(keep_syms)].set_index("symbol")
-        weights = self._cap_weights(sel, gross=scale)
-        self._execute_weights(weights, sel["adv20"])
-        self.held_symbols = set(weights.index)
-        if self.last_rebalance_month is None:
-            self.debug(f"First rebalance {self.time.date()}: cache={len(self.fundamental_cache)} elig={len(df)} pos={len(weights)} scale={scale:.2f}")
-        return True
-
-    # ------------------------------------------------------------------
-    # Optional Phase 3 Gemini Flash-Lite Scoring (Graceful Offline Fallback)
-    # ------------------------------------------------------------------
     def _apply_gemini_veto_sentiment(self, sl: pd.DataFrame) -> pd.DataFrame:
         sl = sl.copy()
         sl["is_trap_veto"] = False
-        sl["net_turnaround"] = 0.0
+        sl["sentiment_score"] = 0.0
         sl["has_news"] = 0
 
         for idx, row in sl.iterrows():
@@ -453,7 +1181,7 @@ class ProjectTridentV2(QCAlgorithm):
                 continue
             try:
                 news_hist = self.history(TiingoNews, nsym, 30, Resolution.DAILY)
-                if news_hist.empty or "title" not in news_hist.columns:
+                if news_hist is None or news_hist.empty or "title" not in news_hist.columns:
                     continue
                 titles = [str(t) for t in news_hist["title"].dropna().tail(5)]
                 if not titles:
@@ -462,22 +1190,22 @@ class ProjectTridentV2(QCAlgorithm):
                 res = self._call_gemini_flash_lite(str(row["cap_tier"]), str(row["sector"]), titles)
                 if res:
                     sl.at[idx, "is_trap_veto"] = bool(res.get("is_trap_veto", False))
-                    sl.at[idx, "net_turnaround"] = float(res.get("turnaround_prob", 0.5)) - float(res.get("value_trap_risk", 0.5))
+                    sl.at[idx, "sentiment_score"] = float(np.clip(res.get("sentiment_score", 0.0), -1.0, 1.0))
             except Exception:
                 continue
 
         sl = sl[~sl["is_trap_veto"]].copy()
-        adj = self._zscore(sl["net_turnaround"].where(sl["has_news"] > 0)).fillna(0.0)
-        sl["final_score"] = sl["phase2_score"] + 0.5 * adj
+        adj = self._plain_z(sl["sentiment_score"].where(sl["has_news"] > 0)).fillna(0.0)
+        sl["final_score"] = sl["phase2_score"] + self.LLM_WEIGHT_V3 * adj
         return sl
 
     def _call_gemini_flash_lite(self, cap_tier: str, sector: str, headlines: list) -> dict:
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{self.GEMINI_MODEL}:generateContent?key={self.gemini_api_key}"
         prompt = (
-            f"Context: {cap_tier}-cap, sector: {sector}.\n"
+            f"Context: {cap_tier}-cap, sector code: {sector}.\n"
             "Recent headlines:\n" + "\n".join(f"- {h}" for h in headlines) + "\n"
-            'Return JSON with keys: {"turnaround_prob": float in [0,1], "value_trap_risk": float in [0,1], "is_trap_veto": bool}. '
-            "Set is_trap_veto=true ONLY for severe permanent impairment (insolvency, fraud/restatement, or secular thesis break)."
+            'Return JSON: {"sentiment_score": float in [-1,1], "is_trap_veto": bool}. '
+            "Set is_trap_veto=true ONLY for severe permanent impairment (insolvency, fraud/restatement, secular break)."
         )
         body = {
             "contents": [{"parts": [{"text": prompt}]}],
@@ -485,65 +1213,671 @@ class ProjectTridentV2(QCAlgorithm):
         }
         resp = requests.post(url, json=body, timeout=8)
         resp.raise_for_status()
-        data = resp.json()
-        text = data["candidates"][0]["content"]["parts"][0]["text"]
+        text = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
         return json.loads(text)
 
     # ------------------------------------------------------------------
-    # Cross-Sectional Z-Scores, Capping & Execution
+    # Daily Close Updates: Strictly Causal Market, GARCH, Shadow & Risk State
     # ------------------------------------------------------------------
-    def _zscore(self, s: pd.Series) -> pd.Series:
+    def on_data(self, slice: Slice) -> None:
+        # Update CBOE VIX term structure
+        for attr, sym in (("vix_val", self.vix), ("vix9d_val", self.vix9d), ("vix3m_val", self.vix3m)):
+            if sym is not None and slice.contains_key(sym) and slice[sym] is not None:
+                v = self._num(getattr(slice[sym], "close", None))
+                if not np.isfinite(v):
+                    v = self._num(getattr(slice[sym], "value", None))
+                if np.isfinite(v) and v > 0.0:
+                    setattr(self, attr, v)
+
+        # Update SPY & IWM closes and returns
+        r_spy = np.nan
+        r_iwm = np.nan
+        bar_date = self.time.date()
+
+        # Drop any delisted equity cleanly from shadow state
+        delistings = getattr(slice, "delistings", None)
+        if delistings:
+            for dsym in list(delistings.keys()):
+                self.shadow_w.pop(dsym, None)
+                self.base_targets.pop(dsym, None)
+                self.held_target_symbols.discard(dsym)
+
+        if slice.bars.contains_key(self.spy):
+            spy_bar = slice.bars[self.spy]
+            spy_c = float(spy_bar.close)
+            spy_t = getattr(spy_bar, "time", None)
+            spy_ord = spy_t.date().toordinal() if (spy_t is not None and hasattr(spy_t, "date")) else bar_date.toordinal()
+            if np.isfinite(spy_c) and spy_c > 0.0:
+                if len(self.spy_closes) >= 1 and self.spy_closes[-1] > 0.0:
+                    r_spy = spy_c / self.spy_closes[-1] - 1.0
+                    lret = math.log(spy_c / self.spy_closes[-1])
+                    self.spy_log_rets.append(lret)
+                    self.spy_lret_by_ord[spy_ord] = lret
+                    if self.uses_garch:
+                        self._update_garch_spy(lret)
+                self.spy_closes.append(spy_c)
+
+        if slice.bars.contains_key(self.iwm):
+            iwm_c = float(slice.bars[self.iwm].close)
+            if np.isfinite(iwm_c) and iwm_c > 0.0:
+                if len(self.iwm_closes) >= 1 and self.iwm_closes[-1] > 0.0:
+                    r_iwm = iwm_c / self.iwm_closes[-1] - 1.0
+                self.iwm_closes.append(iwm_c)
+
+        if self.is_warming_up:
+            return
+
+        # Update shadow unscaled long portfolio & Layer 2/3 causal signals on completed session bars
+        if self.shadow_w and self.last_bar_date != bar_date and slice.bars.contains_key(self.spy):
+            self.last_bar_date = bar_date
+            r_u = self._update_shadow_unscaled_book(slice)
+            if np.isfinite(r_u):
+                self._update_causal_risk_state(r_u, r_spy, r_iwm)
+
+    def _update_garch_spy(self, last_lret: float) -> None:
+        """Exact causal expanding-window GJR-GARCH(1,1) matching features/phase2_vol_scaling.py."""
+        n = len(self.spy_log_rets)
+        if n >= self.GARCH_MIN_TRAIN and (
+            self.garch_params is None or (n - self.GARCH_MIN_TRAIN) % self.GARCH_REFIT_EVERY == 0
+        ):
+            arr = np.array(self.spy_log_rets, dtype=float)
+            self.garch_params = self._fit_gjr_garch(arr)
+
+        if self.garch_params is not None:
+            w, a, b, g = self.garch_params
+            ind = 1.0 if last_lret < 0.0 else 0.0
+            self.garch_s2 = max(1e-12, w + (a + g * ind) * (last_lret ** 2) + b * self.garch_s2)
+        else:
+            self.garch_s2 = max(1e-12, 0.94 * self.garch_s2 + 0.06 * (last_lret ** 2))
+        self.vol_garch_spy = float(math.sqrt(252.0 * self.garch_s2))
+
+    @staticmethod
+    def _fit_gjr_garch(x: np.ndarray):
+        v = float(np.var(x))
+        if not np.isfinite(v) or v <= 1e-12:
+            return None
+        x2 = x * x
+        neg = (x < 0.0).astype(float)
+
+        def nll(p):
+            w, a, b, g = p
+            s2 = np.empty(len(x2))
+            s2[0] = v
+            for t in range(1, len(x2)):
+                s2[t] = w + (a + g * neg[t - 1]) * x2[t - 1] + b * s2[t - 1]
+            s2 = np.maximum(s2, 1e-12)
+            return 0.5 * float(np.sum(np.log(s2) + x2 / s2))
+
+        x0 = np.array([v * 0.05, 0.06, 0.88, 0.06], dtype=float)
+        bounds = [(1e-10, 10.0 * v), (0.0, 0.5), (0.0, 0.999), (0.0, 0.5)]
+        cons = [{"type": "ineq", "fun": lambda p: 0.999 - (p[1] + p[2] + 0.5 * p[3])}]
+        try:
+            res = minimize(nll, x0, method="SLSQP", bounds=bounds, constraints=cons, options={"maxiter": 150, "ftol": 1e-7})
+            if res.success and np.all(np.isfinite(res.x)):
+                return tuple(float(v_) for v_ in res.x)
+        except Exception:
+            pass
+        return (v * 0.05, 0.06, 0.88, 0.06)
+
+    def _update_shadow_unscaled_book(self, slice: Slice) -> float:
+        """Compute daily close-to-close return of the unscaled (g=1.0) base long book for causal risk signals."""
+        port_ret = 0.0
+        new_w = {}
+        rebal_day = self.shadow_rebalanced_today
+        self.shadow_rebalanced_today = False
+
+        for s, w in self.shadow_w.items():
+            if w <= 0.0:
+                continue
+            r_i = 0.0
+            if slice.bars.contains_key(s):
+                bar = slice.bars[s]
+                c_now = float(bar.close)
+                o_now = float(bar.open)
+                prev_c = self.shadow_prev_px.get(s)
+                if prev_c is not None and prev_c > 0.0 and c_now > 0.0:
+                    r_i = c_now / prev_c - 1.0
+                elif rebal_day and o_now > 0.0 and c_now > 0.0:
+                    r_i = c_now / o_now - 1.0
+                if c_now > 0.0 and math.isfinite(c_now):
+                    self.shadow_prev_px[s] = c_now
+            r_i = float(np.clip(r_i, -0.95, 5.0))
+            port_ret += w * r_i
+            new_w[s] = w * (1.0 + r_i)
+
+        denom = 1.0 + port_ret
+        if denom > 1e-6 and new_w:
+            self.shadow_w = {s: w / denom for s, w in new_w.items()}
+        return float(port_ret)
+
+    def _update_causal_risk_state(self, r_u: float, r_spy: float, r_iwm: float) -> None:
+        """Advance all causal Layer 2 (S_port) and Layer 3 (EWMA vols, rolling beta, CPPI) for session t+1."""
+        lam = self.EWMA_LAM
+
+        # 1. Shadow unscaled equity & S_port(t+1)
+        self.eq_u *= (1.0 + r_u)
+        if self.eq_u_ema50 is None:
+            self.eq_u_ema50 = self.eq_u
+            self.eq_u_ema100 = self.eq_u
+        else:
+            self.eq_u_ema50 = (2.0 / 51.0) * self.eq_u + (49.0 / 51.0) * self.eq_u_ema50
+            self.eq_u_ema100 = (2.0 / 101.0) * self.eq_u + (99.0 / 101.0) * self.eq_u_ema100
+
+        s_port_raw = 0.5 * float(self.eq_u < self.eq_u_ema50) + 0.5 * float(self.eq_u < self.eq_u_ema100)
+        a_p = 2.0 / (self.PORT_EMA_SPAN + 1.0)
+        self.s_port_ema = s_port_raw if self.s_port_ema is None else (a_p * s_port_raw + (1.0 - a_p) * self.s_port_ema)
+        self.s_port = float(self.s_port_ema)
+
+        # 2. Causal EWMA long vol for session t+1
+        self.ewma_var_long = lam * self.ewma_var_long + (1.0 - lam) * (r_u ** 2)
+        self.sigma_long_ewma = float(math.sqrt(252.0 * self.ewma_var_long))
+
+        # 3. Causal IWM alpha return & EWMA vol (using prior-session beta_iwm!)
+        if np.isfinite(r_iwm):
+            alpha_iwm = r_u - self.beta_iwm * r_iwm
+            self.ewma_var_alpha_iwm = lam * self.ewma_var_alpha_iwm + (1.0 - lam) * (alpha_iwm ** 2)
+            self.sigma_alpha_iwm = float(math.sqrt(252.0 * self.ewma_var_alpha_iwm))
+
+            # Update 63d causal rolling beta vs IWM for next session (t+1)
+            self.ru_iwm_pairs.append((r_u, r_iwm))
+            if len(self.ru_iwm_pairs) >= self.BETA_MIN_OBS:
+                arr = np.array(self.ru_iwm_pairs, dtype=float)
+                p_arr, b_arr = arr[:, 0], arr[:, 1]
+                vb = float(np.var(b_arr))
+                if vb > 1e-14:
+                    cov = float(np.mean((p_arr - p_arr.mean()) * (b_arr - b_arr.mean())))
+                    self.beta_iwm = float(np.clip(cov / vb, self.BETA_CLIP_LO, self.BETA_CLIP_HI))
+
+        # 4. Causal Cap-Matched alpha return & EWMA vol (using active w_spy_cm, w_iwm_cm!)
+        if np.isfinite(r_spy) and np.isfinite(r_iwm):
+            prev_sigma_alpha_cm = self.sigma_alpha_cm
+            r_cm = self.w_spy_cm * r_spy + self.w_iwm_cm * r_iwm
+            alpha_cm = r_u - r_cm
+            self.ewma_var_alpha_cm = lam * self.ewma_var_alpha_cm + (1.0 - lam) * (alpha_cm ** 2)
+            self.sigma_alpha_cm = float(math.sqrt(252.0 * self.ewma_var_alpha_cm))
+
+            # 5. Shadow V3_3 equity & causal alpha-CPPI multiplier for session t+1 (uses prior sigma_alpha_cm!)
+            if self.uses_cppi:
+                g_v33_tgt = float(np.clip(0.08 / max(prev_sigma_alpha_cm, 1e-6), 0.25, 1.0))
+                if self.shadow_v33_g is None or abs(g_v33_tgt - self.shadow_v33_g) >= self.SCALE_DEADBAND - 1e-12:
+                    self.shadow_v33_g = g_v33_tgt
+                r_v33 = self.shadow_v33_g * alpha_cm
+                self.shadow_v33_eq *= (1.0 + r_v33)
+                self.shadow_v33_peak = max(self.shadow_v33_peak, self.shadow_v33_eq)
+                dd = self.shadow_v33_eq / self.shadow_v33_peak - 1.0
+                x = float(np.clip((dd - self.CPPI_DD_LO) / (self.CPPI_DD_HI - self.CPPI_DD_LO), 0.0, 1.0))
+                self.cppi_mult = self.CPPI_FLOOR + (1.0 - self.CPPI_FLOOR) * x
+
+    def _refresh_macro_dual_stress(self) -> None:
+        """Finalize causal S_macro & S_dual once per session from closes <= t-1."""
+        today = self.time.date()
+        if self.last_macro_eval_date == today:
+            return
+        self.last_macro_eval_date = today
+
+        spy_arr = np.array(self.spy_closes, dtype=float)
+        iwm_arr = np.array(self.iwm_closes, dtype=float)
+
+        f_spy_200 = float(spy_arr[-1] < spy_arr[-200:].mean()) if len(spy_arr) >= 200 else 0.0
+        f_iwm_200 = float(iwm_arr[-1] < iwm_arr[-200:].mean()) if len(iwm_arr) >= 200 else 0.0
+        f_spy_50 = float(spy_arr[-1] < spy_arr[-50:].mean()) if len(spy_arr) >= 50 else 0.0
+        f_iwm_50 = float(iwm_arr[-1] < iwm_arr[-50:].mean()) if len(iwm_arr) >= 50 else 0.0
+
+        f_vix9d = (
+            float((self.vix9d_val / self.vix_val) > 1.02)
+            if (np.isfinite(self.vix9d_val) and np.isfinite(self.vix_val) and self.vix_val > 0)
+            else 0.0
+        )
+        f_vix3m = (
+            float((self.vix_val / self.vix3m_val) > 1.00)
+            if (np.isfinite(self.vix_val) and np.isfinite(self.vix3m_val) and self.vix3m_val > 0)
+            else 0.0
+        )
+        f_breadth = float(self.latest_breadth200 < self.BREADTH_THRESHOLD) if np.isfinite(self.latest_breadth200) else 0.0
+
+        s_macro_raw = (
+            0.20 * f_spy_200
+            + 0.15 * f_iwm_200
+            + 0.10 * f_spy_50
+            + 0.10 * f_iwm_50
+            + 0.15 * f_vix9d
+            + 0.15 * f_vix3m
+            + 0.15 * f_breadth
+        )
+        a_m = 2.0 / (self.MACRO_EMA_SPAN + 1.0)
+        self.s_macro_ema = s_macro_raw if self.s_macro_ema is None else (a_m * s_macro_raw + (1.0 - a_m) * self.s_macro_ema)
+        self.s_macro = float(self.s_macro_ema)
+        self.s_dual = float(np.clip(self.W_MACRO * self.s_macro + self.W_PORT * self.s_port, 0.0, 1.0))
+
+    # ------------------------------------------------------------------
+    # Daily Open Execution: Monthly Rebalance, Scale Deadband, Hedge & BIL
+    # ------------------------------------------------------------------
+    def _compute_target_scale_and_hedges(self, w_spy_cm: float, w_iwm_cm: float):
+        """Return (g_target, h_spy_fn, h_iwm_fn, hedge_frac) from strictly causal state."""
+        rm = self.cfg["risk_mode"]
+        st = self.cfg["sigma_target"]
+        lmin, lmax = self.cfg["l_min"], self.cfg["l_max"]
+        sig_unh = max(self.sigma_long_ewma, self.GARCH_MULT * self.vol_garch_spy)
+
+        hf = 1.0
+        if rm == "unscaled":
+            g_target = 1.0
+        elif rm == "long_only":
+            g_target = float(np.clip((st / max(sig_unh, 1e-6)) * (1.0 - self.REGIME_CUT * self.s_dual), lmin, lmax))
+        elif rm == "beta_neutral_iwm":
+            g_target = float(np.clip(st / max(self.sigma_alpha_iwm, 1e-6), lmin, lmax))
+        elif rm == "beta_neutral_cm":
+            g_target = float(np.clip(st / max(self.sigma_alpha_cm, 1e-6), lmin, lmax))
+        elif rm == "dyn_hedged_cm":
+            hf = float(np.clip(self.H_FLOOR + (1.0 - self.H_FLOOR) * self.s_dual, 0.0, 1.0))
+            eff = math.sqrt(self.sigma_alpha_cm ** 2 + ((1.0 - hf) * sig_unh) ** 2)
+            g_target = float(np.clip(st / max(eff, 1e-6), lmin, lmax))
+        elif rm == "cppi_cm":
+            g_v33 = float(np.clip(st / max(self.sigma_alpha_cm, 1e-6), 0.25, lmax))
+            g_target = float(np.clip(g_v33 * self.cppi_mult, lmin, lmax))
+        else:
+            g_target = 1.0
+
+        hm = self.cfg["hedge_mode"]
+
+        def hedges_for(scale_val: float):
+            if hm == "iwm_beta":
+                h_s, h_i = 0.0, scale_val * self.beta_iwm
+            elif hm == "cap_matched":
+                h_s, h_i = scale_val * w_spy_cm, scale_val * w_iwm_cm
+            elif hm == "cap_matched_dyn":
+                h_s, h_i = scale_val * hf * w_spy_cm, scale_val * hf * w_iwm_cm
+            else:
+                h_s, h_i = 0.0, 0.0
+            return h_s, h_i
+
+        # In strict Reg-T 2x mode, cap g cleanly so L + H never exceeds safe buying power
+        if self.margin_mode == "reg_t" and hm != "none":
+            h_s0, h_i0 = hedges_for(1.0)
+            gross_per_g = 1.0 + h_s0 + h_i0
+            if gross_per_g > 0.0:
+                g_target = min(g_target, self.max_core_gross / gross_per_g)
+
+        return g_target, hedges_for
+
+    def on_market_open(self) -> None:
+        if self.is_warming_up:
+            return
+        if len(self.spy_closes) < 200:
+            return
+
+        if self.uses_dual_regime:
+            self._refresh_macro_dual_stress()
+
+        # Case 1: Monthly Rebalance Open
+        if self.pending_rebalance is not None:
+            reb = self.pending_rebalance
+            self.pending_rebalance = None
+
+            self.base_targets = reb["base_w"]
+            self.base_adv20 = reb["adv20"]
+            self.w_spy_cm = reb["w_spy_cm"]
+            self.w_iwm_cm = reb["w_iwm_cm"]
+            self.last_rebalance_month = reb["month_key"]
+            self.held_target_symbols = set(self.base_targets.keys())
+
+            g_target, hedges_for = self._compute_target_scale_and_hedges(self.w_spy_cm, self.w_iwm_cm)
+            if self.held_scale is None or abs(g_target - self.held_scale) >= self.SCALE_DEADBAND - 1e-12:
+                self.held_scale = g_target
+            h_spy, h_iwm = hedges_for(self.held_scale)
+
+            # Reset shadow unscaled book to base_targets at rebalance open & seed prior adjusted closes
+            self.shadow_w = dict(self.base_targets)
+            self.shadow_rebalanced_today = True
+            for s in self.base_targets:
+                pbuf = self.px_hist.get(s)
+                if pbuf and pbuf[-1][1] > 0.0:
+                    self.shadow_prev_px[s] = float(pbuf[-1][1])
+                elif self.securities.contains_key(s) and self.securities[s].price > 0.0:
+                    self.shadow_prev_px[s] = float(self.securities[s].price)
+
+            target_longs = {s: w * self.held_scale for s, w in self.base_targets.items() if w * self.held_scale > 0.0}
+            self._execute_portfolio(target_longs, h_spy, h_iwm, force_hedge=True, is_rebalance=True)
+
+            self.rebalance_count += 1
+            bil_tgt = self._compute_safe_bil_weight(sum(target_longs.values()), h_spy + h_iwm)
+            self._diag_stats.append((reb["n_eligible"], self.held_scale, h_iwm, bil_tgt, self.sigma_alpha_iwm, self.beta_iwm))
+            if self.rebalance_count <= 2 or self.time.month == 1:
+                self.debug(
+                    f"Rebalance #{self.rebalance_count} {self.time.date()} | elig={reb['n_eligible']} "
+                    f"{reb['p1_diag']} L/M/S={reb['cap_mix']} g={self.held_scale:.2f} "
+                    f"hSPY={h_spy:.2f} hIWM={h_iwm:.2f} BIL={bil_tgt:.2f} beta={self.beta_iwm:.2f} sigA={self.sigma_alpha_iwm:.3f}"
+                )
+            self._plot_diagnostics(h_spy, h_iwm)
+            return
+
+        # Case 2: Intra-Month Scale or Hedge Deadband Check
+        if not self.base_targets or self.held_scale is None:
+            return
+
+        g_target, hedges_for = self._compute_target_scale_and_hedges(self.w_spy_cm, self.w_iwm_cm)
+        scale_trade = abs(g_target - self.held_scale) >= self.SCALE_DEADBAND - 1e-12
+        new_scale = g_target if scale_trade else self.held_scale
+        h_spy, h_iwm = hedges_for(new_scale)
+
+        eq = max(float(self.portfolio.total_portfolio_value), 1.0)
+        cur_h_spy = max(0.0, -float(self.portfolio[self.spy].holdings_value) / eq)
+        cur_h_iwm = max(0.0, -float(self.portfolio[self.iwm].holdings_value) / eq)
+        hedge_trade = (
+            abs(h_spy - cur_h_spy) >= self.HEDGE_DEADBAND - 1e-12
+            or abs(h_iwm - cur_h_iwm) >= self.HEDGE_DEADBAND - 1e-12
+        )
+
+        if scale_trade:
+            self.held_scale = new_scale
+            self.scale_trade_count += 1
+            target_longs = self._build_rescaled_long_targets(new_scale, eq)
+            self._execute_portfolio(target_longs, h_spy, h_iwm, force_hedge=True, is_rebalance=False)
+        elif hedge_trade:
+            self.hedge_trade_count += 1
+            self._execute_hedge_and_sweep(h_spy, h_iwm, force_hedge=True)
+        elif self.cash_etf is not None and self.portfolio.contains_key(self.cash_etf):
+            # Guard intra-month margin drift: trim BIL if total gross exceeds safe cap
+            cur_bil = max(0.0, float(self.portfolio[self.cash_etf].holdings_value) / eq)
+            if cur_bil > 0.001:
+                cur_long_w = sum(
+                    max(0.0, float(kvp.value.holdings_value)) / eq
+                    for kvp in self.portfolio
+                    if kvp.value.invested and kvp.key not in self.reserved_symbols
+                )
+                if (cur_long_w + cur_h_spy + cur_h_iwm + cur_bil) > self.max_total_gross_with_sweep + 0.05:
+                    safe_bil = self._compute_safe_bil_weight(cur_long_w, cur_h_spy + cur_h_iwm)
+                    if safe_bil <= 1e-6:
+                        self.liquidate(self.cash_etf)
+                    elif safe_bil < cur_bil - 0.02:
+                        self.set_holdings(self.cash_etf, safe_bil)
+
+        self._plot_diagnostics(h_spy, h_iwm)
+
+    def _build_rescaled_long_targets(self, new_scale: float, eq: float) -> dict:
+        """Preserve drifted relative weights when rescaling; rebuild from base_targets if currently flat."""
+        base_gross = sum(self.base_targets.values())
+        if new_scale <= 1e-9 or base_gross <= 1e-9:
+            return {}
+        cur_longs = {
+            kvp.key: float(kvp.value.holdings_value) / eq
+            for kvp in self.portfolio
+            if kvp.value.invested and kvp.key not in self.reserved_symbols and kvp.value.holdings_value > 0
+        }
+        tot_cur = sum(cur_longs.values())
+        target_gross = base_gross * new_scale
+        if tot_cur > 0.01:
+            ratio = target_gross / tot_cur
+            return {s: w * ratio for s, w in cur_longs.items()}
+        # rescale_from_base=True (V3): re-enter from base_targets when coming out of 100% cash
+        return {s: w * new_scale for s, w in self.base_targets.items() if w * new_scale > 0.0}
+
+    # ------------------------------------------------------------------
+    # 3-Phase Margin-Safe Execution: (1) Sells/Reductions -> (2) Core -> (3) BIL
+    # ------------------------------------------------------------------
+    def _execute_portfolio(
+        self, target_longs: dict, h_spy: float, h_iwm: float, force_hedge: bool, is_rebalance: bool
+    ) -> None:
+        eq = max(float(self.portfolio.total_portfolio_value), 1.0)
+
+        # Keep only tradeable symbols with valid seeded prices
+        clean_longs = {}
+        for s, w in target_longs.items():
+            if self.securities.contains_key(s) and self.securities[s].price > 0.0:
+                clean_longs[s] = float(w)
+        # Re-normalize slightly if a single symbol lacked data on rebalance day
+        if is_rebalance and clean_longs and len(clean_longs) < len(target_longs):
+            desired_tot = sum(target_longs.values())
+            clean_tot = sum(clean_longs.values())
+            if clean_tot > 0.0:
+                scale_fix = desired_tot / clean_tot
+                clean_longs = {s: w * scale_fix for s, w in clean_longs.items()}
+
+        planned_long_w = sum(clean_longs.values())
+        planned_hedge_w = max(0.0, h_spy) + max(0.0, h_iwm)
+        target_bil = self._compute_safe_bil_weight(planned_long_w, planned_hedge_w)
+
+        # --- Phase A: Liquidations & Exposure Reductions FIRST (free cash & margin) ---
+        for kvp in self.portfolio:
+            s = kvp.key
+            if kvp.value.invested and s not in self.reserved_symbols and s not in clean_longs:
+                self.liquidate(s)
+
+        # Reduce BIL first if we need margin/cash for core portfolio
+        if self.cash_etf is not None and self.securities.contains_key(self.cash_etf):
+            cur_bil = float(self.portfolio[self.cash_etf].holdings_value) / eq
+            if cur_bil > target_bil + self.SWEEP_DEADBAND or (target_bil <= 1e-6 and cur_bil > 0.001):
+                if target_bil <= 1e-6:
+                    self.liquidate(self.cash_etf)
+                else:
+                    self.set_holdings(self.cash_etf, target_bil)
+
+        # Cover/reduce excess short hedges first
+        self._apply_hedge_leg(self.spy, h_spy, eq, force_hedge, reduce_only=True)
+        self._apply_hedge_leg(self.iwm, h_iwm, eq, force_hedge, reduce_only=True)
+
+        # Partial sells on overweight long equities
+        buys = []
+        for s, target_w in clean_longs.items():
+            cur_w = float(self.portfolio[s].holdings_value) / eq if self.portfolio.contains_key(s) else 0.0
+            clipped_w = self._adv_clipped_weight(s, cur_w, target_w, eq)
+            dw = clipped_w - cur_w
+            if dw <= -self.EQUITY_TRADE_MIN_DW:
+                self.set_holdings(s, clipped_w)
+            elif dw >= self.EQUITY_TRADE_MIN_DW:
+                buys.append((s, clipped_w))
+
+        # --- Phase B: Core Strategy Buys & Short Hedge Increases ---
+        for s, clipped_w in buys:
+            self.set_holdings(s, clipped_w)
+
+        self._apply_hedge_leg(self.spy, h_spy, eq, force_hedge, reduce_only=False)
+        self._apply_hedge_leg(self.iwm, h_iwm, eq, force_hedge, reduce_only=False)
+
+        # --- Phase C: Idle Cash Sweep into BIL/SHV LAST ---
+        if self.cash_etf is not None and self.securities.contains_key(self.cash_etf) and self.securities[self.cash_etf].price > 0.0:
+            cur_bil = float(self.portfolio[self.cash_etf].holdings_value) / eq
+            if target_bil > cur_bil + self.SWEEP_DEADBAND:
+                self.set_holdings(self.cash_etf, target_bil)
+
+    def _execute_hedge_and_sweep(self, h_spy: float, h_iwm: float, force_hedge: bool) -> None:
+        eq = max(float(self.portfolio.total_portfolio_value), 1.0)
+        cur_long_w = sum(
+            max(0.0, float(kvp.value.holdings_value)) / eq
+            for kvp in self.portfolio
+            if kvp.value.invested and kvp.key not in self.reserved_symbols
+        )
+        target_bil = self._compute_safe_bil_weight(cur_long_w, max(0.0, h_spy) + max(0.0, h_iwm))
+
+        if self.cash_etf is not None and self.securities.contains_key(self.cash_etf):
+            cur_bil = float(self.portfolio[self.cash_etf].holdings_value) / eq
+            if cur_bil > target_bil + self.SWEEP_DEADBAND or (target_bil <= 1e-6 and cur_bil > 0.001):
+                if target_bil <= 1e-6:
+                    self.liquidate(self.cash_etf)
+                else:
+                    self.set_holdings(self.cash_etf, target_bil)
+
+        self._apply_hedge_leg(self.spy, h_spy, eq, force_hedge, reduce_only=True)
+        self._apply_hedge_leg(self.iwm, h_iwm, eq, force_hedge, reduce_only=True)
+        self._apply_hedge_leg(self.spy, h_spy, eq, force_hedge, reduce_only=False)
+        self._apply_hedge_leg(self.iwm, h_iwm, eq, force_hedge, reduce_only=False)
+
+        if self.cash_etf is not None and self.securities.contains_key(self.cash_etf) and self.securities[self.cash_etf].price > 0.0:
+            cur_bil = float(self.portfolio[self.cash_etf].holdings_value) / eq
+            if target_bil > cur_bil + self.SWEEP_DEADBAND:
+                self.set_holdings(self.cash_etf, target_bil)
+
+    def _apply_hedge_leg(self, sym, target_short_w: float, eq: float, force: bool, reduce_only: bool) -> None:
+        if not self.securities.contains_key(sym) or self.securities[sym].price <= 0.0:
+            return
+        target_short_w = max(0.0, float(target_short_w))
+        cur_w = float(self.portfolio[sym].holdings_value) / eq
+        cur_short_w = max(0.0, -cur_w)
+        diff = target_short_w - cur_short_w
+        if not force and abs(diff) < self.HEDGE_DEADBAND - 1e-12:
+            return
+        if target_short_w <= 1e-6:
+            if reduce_only and abs(cur_w) > 1e-4:
+                self.liquidate(sym)
+            return
+        if reduce_only and diff < -0.0025:
+            self.set_holdings(sym, -target_short_w)
+        elif (not reduce_only) and diff > 0.0025:
+            self.set_holdings(sym, -target_short_w)
+
+    def _compute_safe_bil_weight(self, long_w: float, hedge_w: float) -> float:
+        """Sweep idle cash/short collateral into BIL/SHV while preserving positive cash & margin cushion."""
+        if self.cash_etf is None:
+            return 0.0
+        cash_cap = max(0.0, (1.0 - self.CASH_RESERVE_FRAC) - long_w + hedge_w)
+        margin_cap = max(0.0, self.max_total_gross_with_sweep - long_w - hedge_w)
+        return float(min(cash_cap, margin_cap, 1.0 - self.CASH_RESERVE_FRAC))
+
+    def _adv_clipped_weight(self, sym, cur_w: float, target_w: float, eq: float) -> float:
+        adv = float(self.base_adv20.get(sym, 0.0))
+        if adv > 0.0 and eq > 0.0:
+            max_dw = (self.ADV_PARTICIPATION_CAP * adv) / eq
+            return cur_w + float(np.clip(target_w - cur_w, -max_dw, max_dw))
+        return float(target_w)
+
+    def on_end_of_algorithm(self) -> None:
+        if self._diag_stats:
+            arr = np.array(self._diag_stats, dtype=float)
+            self.debug(
+                f"V3 Summary ({self.book_mode} | {self.margin_mode} | sweep={self.cash_sweep_ticker}): "
+                f"rebs={self.rebalance_count} scale_days={self.scale_trade_count} hedge_days={self.hedge_trade_count} | "
+                f"avg_elig={arr[:,0].mean():.0f} avg_g={arr[:,1].mean():.2f} avg_hIWM={arr[:,2].mean():.2f} "
+                f"avg_BIL={arr[:,3].mean():.2f} avg_sigA={arr[:,4].mean():.3f} avg_beta={arr[:,5].mean():.2f}"
+            )
+
+    def _plot_diagnostics(self, h_spy: float, h_iwm: float) -> None:
+        iso = self.time.isocalendar()
+        wk = (iso[0], iso[1])
+        if self._last_plot_week == wk:
+            return
+        self._last_plot_week = wk
+        eq = max(float(self.portfolio.total_portfolio_value), 1.0)
+        long_w = sum(
+            max(0.0, float(kvp.value.holdings_value)) / eq
+            for kvp in self.portfolio
+            if kvp.value.invested and kvp.key not in self.reserved_symbols
+        )
+        bil_w = (
+            max(0.0, float(self.portfolio[self.cash_etf].holdings_value)) / eq
+            if (self.cash_etf is not None and self.portfolio.contains_key(self.cash_etf))
+            else 0.0
+        )
+        self.plot("Trident Exposure", "LongGross", round(long_w, 4))
+        self.plot("Trident Exposure", "HedgeSPY", round(h_spy, 4))
+        self.plot("Trident Exposure", "HedgeIWM", round(h_iwm, 4))
+        self.plot("Trident Exposure", "CashSweep", round(bil_w, 4))
+        self.plot("Trident Risk", "S_dual", round(self.s_dual, 4))
+        self.plot("Trident Risk", "SigmaAlpha", round(self.sigma_alpha_iwm if "iwm" in self.cfg["risk_mode"] else self.sigma_alpha_cm, 4))
+        self.plot("Trident Risk", "BetaIWM", round(self.beta_iwm, 4))
+
+    # ------------------------------------------------------------------
+    # Math & Safe Extraction Utilities
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _num(val, default: float = np.nan) -> float:
+        if val is None or isinstance(val, bool):
+            return default
+        if isinstance(val, (int, float, np.number)):
+            f = float(val)
+            return f if math.isfinite(f) else default
+        try:
+            f = float(val)
+            return f if math.isfinite(f) else default
+        except Exception:
+            return default
+
+    @staticmethod
+    def _int_code(val, default: int = -1) -> int:
+        if val is None or isinstance(val, bool):
+            return default
+        try:
+            return int(val)
+        except Exception:
+            s = str(val)
+            return int(s) if s.isdigit() else default
+
+    @staticmethod
+    def _pos(val) -> float:
+        f = ProjectTridentV3._num(val, np.nan)
+        return f if (np.isfinite(f) and f > 0.0) else np.nan
+
+    @classmethod
+    def _stmt(cls, obj, attrs: tuple, periods: tuple, allow_zero: bool = True) -> float:
+        if obj is None:
+            return np.nan
+        for attr in attrs:
+            field = getattr(obj, attr, None)
+            if field is None:
+                continue
+            for per in periods:
+                v = cls._num(getattr(field, per, None))
+                if np.isfinite(v) and (allow_zero or v != 0.0):
+                    return v
+            v = cls._num(field)
+            if np.isfinite(v) and (allow_zero or v != 0.0):
+                return v
+        return np.nan
+
+    def _winsorize(self, s: pd.Series) -> pd.Series:
         x = pd.to_numeric(s, errors="coerce")
+        if x.notna().sum() < 10:
+            return x
+        lo, hi = x.quantile(self.WINSOR_Q), x.quantile(1.0 - self.WINSOR_Q)
+        return x.clip(lo, hi)
+
+    @staticmethod
+    def _plain_z(s: pd.Series) -> pd.Series:
+        x = pd.to_numeric(s, errors="coerce")
+        sd = x.std()
+        return (x - x.mean()) / sd if (sd is not None and np.isfinite(sd) and sd > 0.0) else x * 0.0
+
+    @staticmethod
+    def _zscore_clean(x: pd.Series) -> pd.Series:
         if x.notna().sum() < 5:
             return x * np.nan
-        lo, hi = x.quantile(self.WINSOR_Q), x.quantile(1.0 - self.WINSOR_Q)
-        x = x.clip(lo, hi)
         sd = x.std()
-        return ((x - x.mean()) / sd).clip(-4.0, 4.0) if sd and np.isfinite(sd) and sd > 0 else x * 0.0
+        return ((x - x.mean()) / sd) if (sd is not None and np.isfinite(sd) and sd > 0.0) else x * np.nan
 
-    def _composite_z(self, df: pd.DataFrame, cols: list, min_valid: int) -> pd.Series:
-        zs = []
-        for c in cols:
-            zu = self._zscore(df[c])
-            zsec = df.groupby("sector")[c].transform(lambda v: self._zscore(v) if v.notna().sum() >= 5 else v * np.nan).fillna(zu)
-            zs.append((self.SECTOR_WEIGHT * zsec + (1.0 - self.SECTOR_WEIGHT) * zu).clip(-4.0, 4.0))
-        mat = pd.concat(zs, axis=1)
-        valid = mat.notna().sum(axis=1) >= min_valid
-        return mat.mean(axis=1).where(valid)
+    def _zscore_winsor(self, s: pd.Series) -> pd.Series:
+        return self._zscore_clean(self._winsorize(s))
 
-    def _cap_weights(self, sel: pd.DataFrame, gross: float) -> pd.Series:
-        w = pd.Series(gross / len(sel), index=sel.index, dtype=float)
-        ncap = pd.Series(np.where(sel["cap_tier"] == "small", self.CAP_SMALL, self.CAP_LM) * gross, index=sel.index)
+    def _blended_z(self, df: pd.DataFrame, col: str) -> pd.Series:
+        x = self._winsorize(df[col])
+        zu = self._zscore_clean(x)
+        zs = x.groupby(df["sector"]).transform(
+            lambda v: ((v - v.mean()) / v.std()) if (v.notna().sum() >= 5 and np.isfinite(v.std()) and v.std() > 0) else v * np.nan
+        ).fillna(zu)
+        return (self.SECTOR_WEIGHT * zs + (1.0 - self.SECTOR_WEIGHT) * zu).clip(-4.0, 4.0)
+
+    def _cap_weights(self, raw_w: pd.Series, tier: pd.Series, sector: pd.Series, gross: float = 1.0) -> pd.Series:
+        w = raw_w.clip(lower=0.0).astype(float)
+        if w.sum() <= 0.0:
+            return w * 0.0
+        w = w / w.sum() * gross
+        ncap = pd.Series(
+            np.where(tier.reindex(w.index).astype(str).str.startswith("small"), self.CAP_SMALL, self.CAP_LM) * gross,
+            index=w.index,
+        )
         scap = self.CAP_SECTOR * gross
-        sectors = sel["sector"]
+        sec = sector.reindex(w.index)
         for _ in range(50):
             w = np.minimum(w, ncap)
-            sec_tot = w.groupby(sectors).transform("sum")
+            sec_tot = w.groupby(sec).transform("sum")
             over = sec_tot > scap + 1e-12
             if over.any():
                 w[over] = w[over] * (scap / sec_tot[over])
-            deficit = gross - w.sum()
+            deficit = gross - float(w.sum())
             if deficit <= 1e-9:
                 break
-            sec_tot = w.groupby(sectors).transform("sum")
+            sec_tot = w.groupby(sec).transform("sum")
             room = (ncap - w).clip(lower=0.0) * (sec_tot < scap - 1e-12)
-            if room.sum() <= 1e-12:
+            rsum = float(room.sum())
+            if rsum <= 1e-12:
                 break
-            w = w + room / room.sum() * min(deficit, room.sum())
-        return w[w > 0]
-
-    def _execute_weights(self, weights: pd.Series, adv20: pd.Series) -> None:
-        eq = max(float(self.portfolio.total_portfolio_value), 1.0)
-        for kvp in self.portfolio:
-            s = kvp.key
-            if kvp.value.invested and s != self.spy and s not in weights.index:
-                self.liquidate(s)
-        for s, target_w in weights.items():
-            cur_w = self.portfolio[s].holdings_value / eq if self.portfolio.contains_key(s) else 0.0
-            max_dw = (self.ADV_PARTICIPATION_CAP * float(adv20.get(s, 0.0))) / eq if eq > 0 else 0.0
-            if max_dw > 0:
-                clipped_w = cur_w + float(np.clip(target_w - cur_w, -max_dw, max_dw))
-            else:
-                clipped_w = float(target_w)
-            if abs(clipped_w - cur_w) >= 0.0025:
-                self.set_holdings(s, clipped_w)
+            w = w + room / rsum * min(deficit, rsum)
+        return w[w > 0.0]
