@@ -2,6 +2,21 @@
 
 Self-contained QuantConnect LEAN implementation of **Project Trident V3 (Amendment A3)**, defaulting to the beta-neutral flagship **`V3_2_Primary_IWM_Neutral`** with all 8 V3 mandate books switchable via QuantConnect Project Parameters.
 
+## December 20 2026: fixes after the 5.0% CAGR cloud run
+
+Checked against LEAN's public source and by replaying this file on the local research data.
+
+1. **Small trades were silently dropped.** LEAN's `minimum_order_margin_portfolio_percentage` (0.1% of equity, measured in margin) blocks every `set_holdings` trade under 0.4% of equity at 4x leverage. Daily risk scaling needs ~0.08% per stock, so longs stayed put while the IWM hedge moved. Now `0`, with explicit share quantities.
+2. **Fills were at the wrong price.** Market orders sent at 9:31 on daily bars wait for that day's bar and fill at its close. The research book trades at the open. Orders now go out 20 minutes pre-open as market-on-open.
+3. **Universe was about half the research size** (~1,020 eligible vs ~2,100). The `is_primary_share` flag (a missing value reads as `False`) and the primary-exchange code filter are gone; the most liquid share class per company is kept instead, and an empty market cap falls back to shares x price. **Which filter caused the loss is not yet confirmed:** read the new `Universe funnel` log lines.
+4. **Splits looked like dilution.** Share counts are now split-adjusted before the year-over-year comparison.
+5. **No history at the start.** Warm-up now records ~3 years of prices, share counts and statements, so dilution, peak-margin and operating-leverage inputs exist from the first rebalances.
+6. **Late rebalances.** Months whose first session is a Monday, or follows a holiday, could trade one session late.
+7. **Fidelity details.** Same exclusions (shells/SPACs, closed-end funds), no substitute ratios for missing EV yields, 504-session drawdown window, research-style rebalance-day return in the shadow book, merged/untradable names skipped (the PBFX error).
+8. **Costs.** `cost_model=research` (default) charges the local "realistic" 20/35/60 bps round trip by cap tier as slippage, on top of IBKR fees. The earlier run had no slippage. `cost_model=none` restores that.
+
+**What this does and does not explain.** Replayed on the local research data (no LLM), the previous file made 8.8% CAGR with LEAN's order minimum (4,821 orders vs 4,957 in the cloud), against 8.9% for the research book without LLM. So code mechanics explain little of the drop to 5.0%; the rest most likely comes from QuantConnect's stock coverage and Morningstar fundamentals. This version replays at 7.8% with full costs and 9.3% without tier costs. It has not been run in the QuantConnect cloud yet.
+
 ## Why V2 Underperformed on QuantConnect (Root-Cause Fixes in V3)
 
 1. **`AccountType.CASH` T+2/T+1 cash lockups:** In V2, liquidating and buying in the same rebalance caused unsettled-cash rejections, stranding ~35–50% of equity in cash (cutting realized vol in half to ~11.4% and beta to 0.585). **Fixed:** V3 uses `AccountType.MARGIN` with 3-phase margin-freeing order sequencing (exits/reductions → core longs & hedges → `BIL` cash sweep last).
@@ -55,8 +70,39 @@ Self-contained QuantConnect LEAN implementation of **Project Trident V3 (Amendme
    - `book_mode`: default `V3_2_Primary_IWM_Neutral` (any value from the table above).
    - `cash_sweep`: default `BIL` (`BIL`, `SHV`, or `NONE` for pure zero-interest testing).
    - `margin_mode`: default `portfolio_margin` (`4x` IBKR Portfolio Margin for `$1M` hedged account) or `reg_t` (`2x` strict Reg-T).
+   - `cost_model`: default `research` (local realistic tier costs as slippage) or `none` (IBKR fees only).
    - `gemini_api_key`: default empty (no external API calls). Set your Google AI Studio key to enable optional Phase 3 `gemini-3.5-flash-lite` headline screening.
 
 ## Disclaimer
 
 For educational and research purposes only. Not financial or investment advice.
+
+### Diagnostics and findings (December 20 2026, later)
+The backtest page's runtime statistics now show:
+- **Avg eligible:** the average number of eligible stocks.
+- **Funnel avg:** how many stocks each filter removes.
+- **Avg L/M/S held, Avg gross g, Avg BIL:** average large/mid/small holdings, gross exposure and cash in BIL.
+- **Year returns:** the return for each year.
+- **P1 YYYY:** each factor's coverage at the year's first rebalance.
+
+Set the parameter `publish_books=on` to also publish each January's holdings. QuantConnect cuts each value at 200 characters.
+
+Findings from the QuantConnect run versus a local replay of this exact code on the original's FMP data:
+- **Same structure:** the universe size, cap mix, exposure, hedge and factor coverage all match.
+- **Same monthly pattern, lower level:** monthly returns correlate at 0.82, but QuantConnect trails by about 0.23% a month.
+- **Different picks:** only about half of each January's top holdings are the same, because Morningstar and FMP report different fundamental values.
+- **The gap is data, not code:** about 4.9% CAGR on QuantConnect versus 7.8% for the replay, both with research costs. No field mapping error was found.
+
+## Running on the original's FMP fundamentals (parameter `fundamentals=fmp`)
+This mode keeps selection dynamic: every month the algorithm scores and picks stocks with the same rules. The difference is that it reads each company's fundamentals, sector and market cap from the original's point-in-time FMP snapshots, not from QuantConnect's Morningstar data. Only companies in the original's universe are considered. Companies are matched by CIK, then by ticker. QuantConnect still supplies prices, volume, trading and the liquidity and history filters.
+
+Checked locally: replaying this mode on the original's data gives 7.79% CAGR, the same as the Morningstar-path replay on FMP inputs, so the wrapper changes nothing else.
+
+Setup:
+1. **Export the data.** From the `Project_Trident_Combined_Proposal` folder, run `python <QC folder>\tools\export_fmp_fundamentals.py <QC folder>\objectstore`. The output is already in `objectstore\`: `trident_fmp_2016..2026.csv.gz`, about 35 MB.
+2. **Get the files into QuantConnect,** either way:
+   - **Object Store (paid organizations only):** go to Organization > Object Store, click Upload, and drop in the `.csv.gz` files at the root, so the keys are `trident_fmp_<YYYY>.csv.gz`.
+   - **Free tier:** run the exporter with `--plain` and put the `.csv` files at a private direct-download link. Then set the parameter `fmp_url` to the folder URL; the algorithm downloads `<fmp_url>/trident_fmp_<YYYY>.csv`.
+3. **Set the parameter** `fundamentals` to `fmp` and run. A year with no file prints `FMP fundamentals: no file for <YYYY>`.
+
+For live trading, re-run the exporter after each month-end data refresh and upload the current year's file again before the first trading day of the new month.

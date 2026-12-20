@@ -1,6 +1,8 @@
 # region imports
 from AlgorithmImports import *
 from collections import deque
+import gzip
+import io
 import json
 import math
 import numpy as np
@@ -8,6 +10,77 @@ import pandas as pd
 import requests
 from scipy.optimize import minimize
 # endregion
+
+
+class ResearchCostSlippage:
+    """Half the local research round-trip cost per side (config.COST_BPS_RT "realistic"), applied as slippage."""
+
+    def __init__(self, algo) -> None:
+        self.algo = algo
+
+    def get_slippage_approximation(self, asset, order) -> float:
+        return float(asset.price) * self.algo._cost_rt_bps(asset.symbol) / 2.0 / 1e4
+
+
+class _NS:
+    def __init__(self, **kw):
+        self.__dict__.update(kw)
+
+
+def _per(v, q=None):
+    return _NS(twelve_months=v, three_months=v if q is None else q, value=v, one_year=v)
+
+
+class FmpFundamental:
+    """Stands in for a QuantConnect Fundamental object, filled from the original's FMP snapshot row.
+
+    Same field layout as the Morningstar object, so the selection and scoring code runs unchanged.
+    """
+    has_fundamental_data = True
+    split_factor = 1.0
+    valuation_ratios = None
+    company_profile = None
+
+    def __getattr__(self, name):
+        # Anything not taken from FMP (dollar_volume, end_time, ...) comes from QuantConnect's own object
+        return getattr(self.__dict__["_qc"], name)
+
+    def __init__(self, f, row):
+        self.__dict__["_qc"] = f
+        nan = float("nan")
+        g = lambda k: (nan if row.get(k) is None or row[k] != row[k] else float(row[k]))
+        self.symbol = f.symbol
+        self.price = f.price
+        self.market_cap = g("mcap")
+        self.asset_classification = _NS(
+            morningstar_sector_code=int(row["sec"]),
+            morningstar_industry_group_code=int(row["ig"]),
+            morningstar_industry_code=int(row["ic"]),
+        )
+        # The original universe is already US common stock with one share class per company
+        self.company_reference = _NS(country_id="USA", primary_exchange_id="", company_id=str(row["symbol"]),
+                                     legal_name="", cik=str(row.get("cik") or ""))
+        self.security_reference = _NS(security_type="ST00000001", is_depositary_receipt=False, is_primary_share=True)
+        rev = g("revenue_ttm")
+        prev = g("revenue_ttm_yoy_prev")
+        self.financial_statements = _NS(
+            income_statement=_NS(
+                total_revenue=_per(rev), ebit=_per(g("ebit_ttm")), ebitda=_per(g("ebitda_ttm")),
+                gross_profit=_per(g("gross_profit_ttm")), net_income=_per(g("net_income_ttm"), g("net_income")),
+                interest_expense=_per(g("interest_expense_ttm")),
+            ),
+            balance_sheet=_NS(
+                total_assets=_per(g("total_assets")), stockholders_equity=_per(g("equity")),
+                total_debt=_per(g("total_debt")),
+                cash_cash_equivalents_and_short_term_investments=_per(g("cash_sti")),
+            ),
+            cash_flow_statement=_NS(operating_cash_flow=_per(g("ocf_ttm")), free_cash_flow=_per(g("fcf_ttm"))),
+            file_date=_per(row["ka_dt"]),
+            period_ending_date=_per(row["pe_dt"]),
+        )
+        self.earning_reports = _NS(diluted_average_shares=_per(g("shares_dil")),
+                                   basic_average_shares=_per(g("shares_basic")))
+        self.operation_ratios = _NS(revenue_growth=_NS(one_year=(rev / prev - 1.0) if prev > 0 else nan))
 
 
 class ProjectTridentV3(QCAlgorithm):
@@ -40,6 +113,7 @@ class ProjectTridentV3(QCAlgorithm):
                                   V3_1_LongOnly_AllCap | V3_1b_LongOnly_MidLarge
       - cash_sweep     : Default "BIL" ("BIL" | "SHV" | "NONE")
       - margin_mode    : Default "portfolio_margin" ("portfolio_margin" 4x IBKR PM | "reg_t" 2x Reg-T)
+      - cost_model     : Default "research" (local "realistic" tier costs as slippage) | "none" (IBKR fees only)
       - gemini_api_key : Default "" (empty = offline neutral pass-through)
     """
 
@@ -49,12 +123,18 @@ class ProjectTridentV3(QCAlgorithm):
     ADV_FLOOR_MIDLARGE = 10_000_000.0
     COARSE_DV_PREFILTER = 1_000_000.0
     MIN_HISTORY_BARS = 252
-    BOOTSTRAP_BARS = 300
+    BOOTSTRAP_BARS = 505                # full 504-session window for dd_504, as in the local price panel
     BOOTSTRAP_CHUNK = 300
     LARGE_CAP_MIN = 10e9
     SMALL_CAP_MAX = 2e9
     FUND_STALE_FILE_DAYS = 420
-    US_EXCHANGES = {"NYS", "NAS", "ASE", "ARCX", "BATS"}
+    WARMUP_SESSIONS = 800               # ~3y of price + statement history before the first trade
+    OPEN_ORDER_LEAD_MIN = 20            # orders go out pre-open as market-on-open, filling at the official open
+
+    # Local "realistic" all-in round-trip costs in bps (config.COST_BPS_RT, HedgeParams)
+    COST_RT_BPS = {"large": 20.0, "mid": 35.0, "small": 60.0}
+    COST_RT_BPS_SPY = 5.0
+    COST_RT_BPS_IWM = 8.0
 
     # --- Portfolio Caps & Execution (config.py & portfolio_engine.py) ---
     CAP_LM = 0.05
@@ -185,6 +265,9 @@ class ProjectTridentV3(QCAlgorithm):
 
         self.set_brokerage_model(BrokerageName.INTERACTIVE_BROKERS_BROKERAGE, AccountType.MARGIN)
         self.settings.free_portfolio_value_percentage = 0.01
+        # LEAN's default drops any set_holdings trade below 0.1% of equity in MARGIN terms, i.e. below 0.4% of equity
+        # at 4x leverage. A 0.04 scale step is only ~0.08% per stock, so the de-risking trades never reached the market.
+        self.settings.minimum_order_margin_portfolio_percentage = 0
 
         # ADJUSTED mode fixes V2's RAW split-corruption in momentum/vol/drawdown
         self.universe_settings.resolution = Resolution.DAILY
@@ -194,6 +277,21 @@ class ProjectTridentV3(QCAlgorithm):
         self.universe_settings.leverage = self.equity_leverage
 
         # Seed newly added monthly equities with prior-close prices AND apply IBKR Portfolio Margin leverage
+        cost_param = (self.get_parameter("cost_model") or "research").strip().lower()
+        self.cost_model = "none" if cost_param == "none" else "research"
+        # fundamentals: "morningstar" (QuantConnect's own data) | "fmp" (the original's FMP snapshots, uploaded to
+        # the Object Store as trident_fmp_<YYYY>.csv.gz by tools/export_fmp_fundamentals.py). Scoring stays dynamic.
+        self.fund_source = "fmp" if (self.get_parameter("fundamentals") or "morningstar").strip().lower() == "fmp" else "morningstar"
+        self._fmp_years = {}       # year -> {snapshot_date: {"cik": {...}, "sym": {...}}}
+        self._fmp_missing = set()
+        self.fmp_url = (self.get_parameter("fmp_url") or "").strip()
+        # Diagnostic: publish each month's long book (tickers, largest weight first) as runtime statistics
+        self.publish_books = (self.get_parameter("publish_books") or "off").strip().lower() == "on"
+        self._books = {}
+        self._p1_years = set()
+        self.tier_by_symbol = {}    # Symbol -> cap tier at the latest rebalance (drives research costs)
+        self.spy = self.iwm = self.cash_etf = None
+
         self._base_security_initializer = BrokerageModelSecurityInitializer(
             self.brokerage_model,
             FuncSecuritySeeder(self.get_last_known_prices),
@@ -227,7 +325,6 @@ class ProjectTridentV3(QCAlgorithm):
         ).symbol
         self.set_benchmark(self.spy)
 
-        self.cash_etf = None
         if self.cash_sweep_ticker != "NONE":
             self.cash_etf = self.add_equity(
                 self.cash_sweep_ticker, Resolution.DAILY, data_normalization_mode=DataNormalizationMode.ADJUSTED
@@ -249,7 +346,10 @@ class ProjectTridentV3(QCAlgorithm):
         self.dv_hist = {}           # Symbol -> deque[dollar_volume] maxlen=25
         self.last_seen_ord = {}     # Symbol -> date_ord for periodic stale pruning
         self.q_hist = {}            # Symbol -> deque[dict] maxlen=16 (deduplicated quarters)
-        self.share_hist = {}        # Symbol -> deque[(date_ord, shares_dil, shares_basic)] maxlen=24
+        self.share_hist = {}        # Symbol -> deque[(date_ord, split-adj shares_dil, split-adj shares_basic)]
+        self.share_last = {}        # Symbol -> {"d"|"b": (as-reported shares, split-adjusted shares)}
+        self._warm_month = None     # last month whose statements were recorded during warm-up
+        self.funnel = {}            # universe filter counts of the latest selection
         self.last_eligible_symbols = set()
         self.latest_breadth200 = np.nan
 
@@ -281,6 +381,7 @@ class ProjectTridentV3(QCAlgorithm):
         self.shadow_w = {}          # Symbol -> drifted unscaled long weight (sum ~1.0)
         self.shadow_prev_px = {}    # Symbol -> prior session adjusted close
         self.shadow_rebalanced_today = False
+        self.shadow_prev_w = {}     # pre-rebalance weights: they earn the overnight leg on rebalance day
         self.ru_iwm_pairs = deque(maxlen=self.BETA_WIN)
         self.beta_iwm = 1.0
         self.ewma_var_alpha_iwm = (self.EWMA_INIT_VOL ** 2) / 252.0
@@ -310,6 +411,11 @@ class ProjectTridentV3(QCAlgorithm):
         self.scale_trade_count = 0
         self.hedge_trade_count = 0
         self._diag_stats = []
+        self._funnel_sum = {}
+        self._cap_mix_sum = [0, 0, 0]
+        self._year_start_eq = None
+        self._year_start_yr = None
+        self._year_rets = []
         self._last_prune_year = None
         self._last_plot_week = None
 
@@ -317,22 +423,34 @@ class ProjectTridentV3(QCAlgorithm):
         self.add_universe(self.coarse_selection, self.fine_selection)
         self.schedule.on(
             self.date_rules.every_day(self.spy),
-            self.time_rules.after_market_open(self.spy, 1),
+            self.time_rules.before_market_open(self.spy, self.OPEN_ORDER_LEAD_MIN),
             self.on_market_open,
         )
 
-        # Warm up 510 trading days of static SPY/IWM/BIL/VIX feeds (<1s; universe does not run in warmup)
-        self.set_warm_up(510, Resolution.DAILY)
+        # Warm up the static feeds AND the universe trackers (prices, monthly statements, share counts) so that
+        # dilution, own-history margins and operating leverage are available from the first rebalance.
+        self.set_warm_up(self.WARMUP_SESSIONS, Resolution.DAILY)
 
         self.debug(
             f"Initialized ProjectTridentV3 | book={self.book_mode} | margin={self.margin_mode}({self.equity_leverage:.0f}x) "
-            f"| cash_sweep={self.cash_sweep_ticker} | llm={self.enable_llm}"
+            f"| cash_sweep={self.cash_sweep_ticker} | costs={self.cost_model} | llm={self.enable_llm}"
         )
 
     def _custom_security_initializer(self, security) -> None:
         self._base_security_initializer.initialize(security)
         if security.type == SecurityType.EQUITY:
             security.set_leverage(self.equity_leverage)
+            if self.cost_model == "research":
+                security.set_slippage_model(ResearchCostSlippage(self))
+
+    def _cost_rt_bps(self, sym) -> float:
+        if self.cost_model != "research" or sym == self.cash_etf:
+            return 0.0                # the local book holds T-bill cash directly, so the sweep is cost-free
+        if sym == self.spy:
+            return self.COST_RT_BPS_SPY
+        if sym == self.iwm:
+            return self.COST_RT_BPS_IWM
+        return self.COST_RT_BPS.get(self.tier_by_symbol.get(sym, "mid"), self.COST_RT_BPS["mid"])
 
     def _try_add_cboe(self, ticker: str):
         try:
@@ -350,31 +468,23 @@ class ProjectTridentV3(QCAlgorithm):
             int(getattr(MorningstarSectorCode, "ENERGY", 309)),
             int(getattr(MorningstarSectorCode, "INDUSTRIALS", 310)),
         }
-        self.cyclical_ind_group_codes = set()
-        for name, fallback in (
-            ("SEMICONDUCTORS", 31120),
-            ("HARDWARE", 31130),
-            ("AUTOS", 10200),
-            ("METALS_AND_MINING", 10140),
-            ("STEEL", 10150),
-            ("CHEMICALS", 10120),
-            ("CONSTRUCTION", 31030),
-            ("TRANSPORTATION", 31090),
-            ("OIL_AND_GAS", 30910),
-        ):
-            val = getattr(MorningstarIndustryGroupCode, name, fallback) if "MorningstarIndustryGroupCode" in globals() else fallback
-            try:
-                self.cyclical_ind_group_codes.add(int(val))
-            except Exception:
-                pass
+        # Technology names the local industry keywords treat as cyclical (semiconductor, computer hardware,
+        # electronic components). Every other keyword industry already sits in a cyclical sector.
+        self.cyclical_ind_group_codes = {31130}
+        self.cyclical_industry_codes = {31120020, 31120040}
+        self.shell_industry_code = 10350010
+        self.asset_mgmt_industry_code = 10310010
+
+    def _target_month_key(self):
+        """(year, month) of the session this selection will trade in. Selection runs at midnight after the prior
+        close, so on the last close of a month the next session already belongs to the new month."""
+        nxt = self.securities[self.spy].exchange.hours.get_next_market_open(self.time, False)
+        return (nxt.year, nxt.month)
 
     # ------------------------------------------------------------------
     # Universe Selection: Daily Coarse Tracker + Monthly Fine V3 Scorer
     # ------------------------------------------------------------------
     def coarse_selection(self, coarse):
-        if self.is_warming_up:
-            return []
-
         d_ord = self.time.date().toordinal()
         px_hist = self.px_hist
         dv_hist = self.dv_hist
@@ -395,9 +505,14 @@ class ProjectTridentV3(QCAlgorithm):
                 seen_map.pop(s, None)
                 self.q_hist.pop(s, None)
                 self.share_hist.pop(s, None)
+                self.share_last.pop(s, None)
 
-        month_key = (self.time.year, self.time.month)
-        need_monthly = (self.last_rebalance_month != month_key) and (self.pending_rebalance is None)
+        month_key = self._target_month_key()
+        warming = self.is_warming_up
+        if warming:
+            need_monthly = self._warm_month != month_key
+        else:
+            need_monthly = (self.last_rebalance_month != month_key) and (self.pending_rebalance is None)
         coarse_candidates = [] if need_monthly else None
 
         for c in coarse:
@@ -436,11 +551,11 @@ class ProjectTridentV3(QCAlgorithm):
                     coarse_candidates.append(sym)
 
         # Update causal Breadth200 over latest PIT-eligible universe
-        if self.uses_dual_regime and self.last_eligible_symbols:
+        if self.uses_dual_regime and self.last_eligible_symbols and not warming:
             self.latest_breadth200 = self._compute_breadth200()
 
         if not need_monthly:
-            return Universe.UNCHANGED
+            return [] if warming else Universe.UNCHANGED
 
         return coarse_candidates
 
@@ -461,10 +576,79 @@ class ProjectTridentV3(QCAlgorithm):
             return np.nan
         return float(above) / float(valid)
 
-    def fine_selection(self, fine):
-        if self.is_warming_up:
+    def _fmp_load_year(self, yr: int):
+        if yr in self._fmp_years or yr in self._fmp_missing:
+            return self._fmp_years.get(yr)
+        key = f"trident_fmp_{yr}.csv.gz"
+        dtypes = {"d": str, "symbol": str, "cik": str, "pe": str, "ka": str}
+        df = None
+        try:
+            if self.object_store.contains_key(key):
+                raw = bytes(bytearray(self.object_store.read_bytes(key)))
+                df = pd.read_csv(io.BytesIO(gzip.decompress(raw)), dtype=dtypes)
+            elif self.fmp_url:
+                # Free-tier route: plain CSV files at a private download link (parameter fmp_url)
+                text = self.download(f"{self.fmp_url.rstrip('/')}/trident_fmp_{yr}.csv")
+                if text and text.startswith("d,"):
+                    df = pd.read_csv(io.StringIO(text), dtype=dtypes)
+        except Exception as e:
+            self.debug(f"FMP fundamentals: could not read {yr}: {e}")
+        if df is None:
+            self._fmp_missing.add(yr)
+            self.debug(f"FMP fundamentals: no file for {yr}")
+            return None
+        df["pe_dt"] = pd.to_datetime(df["pe"], format="%Y%m%d")
+        df["ka_dt"] = pd.to_datetime(df["ka"], format="%Y%m%d")
+        snaps = {}
+        for d, g in df.groupby("d"):
+            recs = g.to_dict("records")
+            by_cik = {}
+            for r in recs:
+                c = str(r.get("cik") or "")
+                if c and c != "nan" and c not in by_cik:
+                    by_cik[c] = r
+            snaps[pd.Timestamp(d).date()] = {"cik": by_cik, "sym": {r["symbol"]: r for r in recs}}
+        self._fmp_years = {y: v for y, v in self._fmp_years.items() if y >= yr - 1}
+        self._fmp_years[yr] = snaps
+        return snaps
+
+    def _fmp_snapshot(self):
+        """Latest month-end snapshot strictly before today (selection runs at midnight after that close)."""
+        today = self.time.date()
+        best = None
+        for yr in (today.year, today.year - 1):
+            snaps = self._fmp_load_year(yr)
+            if not snaps:
+                continue
+            for d in snaps:
+                if d < today and (best is None or d > best[0]):
+                    best = (d, snaps[d])
+            if best is not None:
+                break
+        return best[1] if best else None
+
+    def _fmp_wrap(self, fine):
+        """Keep only the original's universe and give each stock the original's FMP fundamentals."""
+        snap = self._fmp_snapshot()
+        if snap is None:
             return []
-        month_key = (self.time.year, self.time.month)
+        out = []
+        for f in fine:
+            cik = str(getattr(f.company_reference, "cik", None) or "").lstrip("0")
+            row = snap["cik"].get(cik) if cik else None
+            if row is None:
+                row = snap["sym"].get(f.symbol.value)
+            if row is not None:
+                out.append(FmpFundamental(f, row))
+        return out
+
+    def fine_selection(self, fine):
+        month_key = self._target_month_key()
+        if self.fund_source == "fmp":
+            fine = self._fmp_wrap(list(fine))
+        if self.is_warming_up:
+            self._record_statement_history(fine, month_key)
+            return []
         if self.last_rebalance_month == month_key or self.pending_rebalance is not None:
             return Universe.UNCHANGED
 
@@ -475,11 +659,16 @@ class ProjectTridentV3(QCAlgorithm):
         # Step 1: Filter to PIT US common stocks & extract raw Morningstar statements
         candidates = []
         need_bootstrap = []
+        fun = self.funnel = {"fine": 0}
         for f in fine:
-            if not self._passes_us_common_filter(f):
+            fun["fine"] += 1
+            reason = self._exclusion_reason(f)
+            if reason:
+                fun[reason] = fun.get(reason, 0) + 1
                 continue
-            mcap = self._num(f.market_cap)
+            mcap = self._market_cap(f)
             if not (np.isfinite(mcap) and mcap > 0.0):
+                fun["no_mcap"] = fun.get("no_mcap", 0) + 1
                 continue
             cap_tier = "small" if mcap < self.SMALL_CAP_MAX else ("mid" if mcap < self.LARGE_CAP_MIN else "large")
             if cap_filter == "mid_large" and cap_tier == "small":
@@ -504,12 +693,12 @@ class ProjectTridentV3(QCAlgorithm):
         # Step 3: Attach causal price/liquidity features & enforce PIT eligibility rules
         spy_lret_map = self.spy_lret_by_ord if self.cfg["defensive_factors"] else None
         records = []
-        eligible_syms = set()
         for row in candidates:
             sym = row["symbol"]
             buf = self.px_hist.get(sym)
             dvb = self.dv_hist.get(sym)
             if buf is None or len(buf) < self.MIN_HISTORY_BARS:
+                fun["short_hist"] = fun.get("short_hist", 0) + 1
                 continue
 
             ords = [o for o, _ in buf]
@@ -520,9 +709,8 @@ class ProjectTridentV3(QCAlgorithm):
             adv20 = float(np.median(list(dvb)[-20:])) if (dvb and len(dvb) >= 15) else row["dv_fallback"]
             adv_floor = self.ADV_FLOOR_SMALL if row["cap_tier"] == "small" else self.ADV_FLOOR_MIDLARGE
             if not (np.isfinite(adv20) and adv20 >= adv_floor):
+                fun["low_adv"] = fun.get("low_adv", 0) + 1
                 continue
-
-            eligible_syms.add(sym)
 
             # Exact Phase 1 price features (features/phase1_fundamentals.py)
             n_px = len(closes)
@@ -536,7 +724,7 @@ class ProjectTridentV3(QCAlgorithm):
             lr = np.diff(np.log(np.maximum(closes, 1e-12)))
             vol_126 = float(np.std(lr[-126:], ddof=1) * math.sqrt(252.0)) if len(lr) >= 100 else np.nan
             vol_63 = float(np.std(lr[-63:], ddof=1) * math.sqrt(252.0)) if len(lr) >= 50 else np.nan
-            peak_504 = float(np.max(closes))
+            peak_504 = float(np.max(closes[-504:]))
             dd_504 = float(closes[-1] / peak_504 - 1.0) if peak_504 > 0 else np.nan
 
             ivol_126 = np.nan
@@ -550,6 +738,18 @@ class ProjectTridentV3(QCAlgorithm):
             row["dd_504"] = dd_504
             row["ivol_126"] = ivol_126
             records.append(row)
+
+        # One share class per company, the most liquid one (local drop_secondary_classes). The vendor's
+        # is_primary_share flag is NOT used: a missing flag reads as False and would drop the whole company.
+        best = {}
+        for row in records:
+            cur = best.get(row["company_id"])
+            if cur is None or row["adv20"] > cur["adv20"]:
+                best[row["company_id"]] = row
+        fun["second_class"] = len(records) - len(best)
+        records = list(best.values())
+        eligible_syms = {row["symbol"] for row in records}
+        fun["elig"] = len(records)
 
         if eligible_syms:
             self.last_eligible_symbols = eligible_syms
@@ -582,6 +782,10 @@ class ProjectTridentV3(QCAlgorithm):
             "adv20": {s: float(adv_map.get(s, 0.0)) for s in base_w.index},
             "w_spy_cm": w_spy_cm,
             "w_iwm_cm": w_iwm_cm,
+            "tiers": {row["symbol"]: row["cap_tier"] for row in records},
+            "funnel": " ".join(f"{k}={v}" for k, v in fun.items()),
+            "funnel_dict": dict(fun),
+            "cap_counts": (n_l, n_m, n_s),
             "n_eligible": len(records),
             "p1_diag": p1_diag,
             "cap_mix": f"{n_l}/{n_m}/{n_s}",
@@ -595,27 +799,48 @@ class ProjectTridentV3(QCAlgorithm):
         selected = set(base_w.index) | invested_longs | self.held_target_symbols
         return list(selected)
 
-    def _passes_us_common_filter(self, f) -> bool:
-        try:
-            cr = f.company_reference
-            sr = f.security_reference
-            country = getattr(cr, "country_id", None)
-            if country and str(country).upper() not in ("USA", "US"):
-                return False
-            exch = getattr(cr, "primary_exchange_id", None)
-            if exch and str(exch).upper() not in self.US_EXCHANGES:
-                return False
-            sec_type = getattr(sr, "security_type", None)
-            if sec_type and str(sec_type) != "ST00000001":
-                return False
-            if getattr(sr, "is_depositary_receipt", False):
-                return False
-            is_primary = getattr(sr, "is_primary_share", True)
-            if is_primary is False:
-                return False
-        except Exception:
-            pass
-        return True
+    def _record_statement_history(self, fine, month_key) -> None:
+        """Warm-up only: store monthly share counts and quarterly statements. Never selects or trades."""
+        self._warm_month = month_key
+        d_ord = self.time.date().toordinal()
+        for f in fine:
+            if self._exclusion_reason(f):
+                continue
+            mcap = self._market_cap(f)
+            if np.isfinite(mcap) and mcap > 0.0:
+                self._extract_fundamental_row(f, f.symbol, mcap, "mid", d_ord, self.time)
+
+    def _market_cap(self, f) -> float:
+        """Vendor market cap, else shares outstanding x raw price when the vendor field is empty."""
+        mcap = self._num(f.market_cap)
+        if np.isfinite(mcap) and mcap > 0.0:
+            return mcap
+        cp = getattr(f, "company_profile", None)
+        for attr in ("shares_outstanding", "share_class_level_shares_outstanding"):
+            sh = self._num(getattr(cp, attr, None)) if cp is not None else np.nan
+            if np.isfinite(sh) and sh > 0.0:
+                return sh * float(f.price or 0.0)
+        return np.nan
+
+    def _exclusion_reason(self, f) -> str:
+        """Local universe_builder.exclusion_reason: drop ADRs, non-US, non-common, shells/SPACs, closed-end funds."""
+        cr = f.company_reference
+        sr = f.security_reference
+        country = str(getattr(cr, "country_id", None) or "").upper()
+        if country and country not in ("USA", "US"):
+            return "non_us"
+        sec_type = str(getattr(sr, "security_type", None) or "")
+        if sec_type and sec_type != "ST00000001":
+            return "not_common"
+        if getattr(sr, "is_depositary_receipt", False):
+            return "adr"
+        ind = self._int_code(getattr(f.asset_classification, "morningstar_industry_code", None))
+        name = str(getattr(cr, "legal_name", None) or getattr(cr, "standard_name", None) or "").lower()
+        if ind == self.shell_industry_code or "acquisition corp" in name or "blank check" in name:
+            return "shell"
+        if ind == self.asset_mgmt_industry_code and ("trust" in name or "fund" in name):
+            return "closed_end"
+        return ""
 
     def _extract_fundamental_row(self, f, sym, mcap: float, cap_tier: str, d_ord: int, now_dt) -> dict:
         ac = f.asset_classification
@@ -623,7 +848,12 @@ class ProjectTridentV3(QCAlgorithm):
         ind_code = self._int_code(getattr(ac, "morningstar_industry_group_code", None))
 
         is_fin = (sec_code == self.fin_sector_code)
-        is_cyc = (sec_code in self.cyclical_sector_codes) or (ind_code in self.cyclical_ind_group_codes)
+        industry = self._int_code(getattr(ac, "morningstar_industry_code", None))
+        is_cyc = (
+            sec_code in self.cyclical_sector_codes
+            or ind_code in self.cyclical_ind_group_codes
+            or industry in self.cyclical_industry_codes
+        )
 
         fs = f.financial_statements
         inc = fs.income_statement
@@ -667,7 +897,8 @@ class ProjectTridentV3(QCAlgorithm):
             shares_dil = shares_basic = np.nan
         else:
             rev_ttm = self._stmt(inc, ("total_revenue", "operating_revenue"), ttm_periods, allow_zero=False)
-            ebit_ttm = self._stmt(inc, ("ebit", "operating_income", "total_operating_income_as_reported"), ttm_periods)
+            # Local "ebit" is FMP operatingIncome; Morningstar "ebit" adds non-operating items, so it is the last resort
+            ebit_ttm = self._stmt(inc, ("operating_income", "total_operating_income_as_reported", "ebit"), ttm_periods)
             if not np.isfinite(ebit_ttm) and np.isfinite(rev_ttm):
                 op_m = self._stmt(op, ("operation_margin",), ("one_year", "value"))
                 if np.isfinite(op_m):
@@ -710,8 +941,8 @@ class ProjectTridentV3(QCAlgorithm):
                 bs_periods,
             )
 
-            shares_dil = self._stmt(er, ("diluted_average_shares",), ("twelve_months", "three_months", "value"), allow_zero=False)
-            shares_basic = self._stmt(er, ("basic_average_shares",), ("twelve_months", "three_months", "value"), allow_zero=False)
+            shares_dil = self._stmt(er, ("diluted_average_shares",), ("three_months", "value", "twelve_months"), allow_zero=False)
+            shares_basic = self._stmt(er, ("basic_average_shares",), ("three_months", "value", "twelve_months"), allow_zero=False)
             if not (np.isfinite(shares_dil) and shares_dil > 0):
                 shares_dil = self._stmt(bs, ("ordinary_shares_number", "share_issued"), bs_periods, allow_zero=False)
             if not (np.isfinite(shares_dil) and shares_dil > 0) and cp is not None:
@@ -722,7 +953,12 @@ class ProjectTridentV3(QCAlgorithm):
                 shares_basic = shares_dil
 
         # Record PIT share count history & compute YoY fundamental dilution
-        dilution_yoy = self._update_and_get_dilution(sym, d_ord, shares_dil, shares_basic)
+        split_f = self._num(getattr(f, "split_factor", None))
+        dilution_yoy = self._update_and_get_dilution(
+            sym, d_ord,
+            self._split_adjusted_shares(sym, "d", shares_dil, split_f),
+            self._split_adjusted_shares(sym, "b", shares_basic, split_f),
+        )
 
         # Record deduplicated PIT quarterly fundamental history & compute history features
         rev_g_yoy = self._stmt(op, ("revenue_growth",), ("one_year", "value"))
@@ -738,36 +974,24 @@ class ProjectTridentV3(QCAlgorithm):
         cash_0 = cash_sti if np.isfinite(cash_sti) else 0.0
         ev_raw = mcap + debt_0 - cash_0
         ev = ev_raw if ev_raw > 0.05 * mcap else np.nan
-        if not np.isfinite(ev) and cp is not None:
-            cp_ev = self._num(getattr(cp, "enterprise_value", None))
-            if np.isfinite(cp_ev) and cp_ev > 0.05 * mcap:
-                ev = cp_ev
+        # Local leaves the EV yields missing when EV <= 5% of market cap (min_valid then decides); no substitutes.
 
         pe_r = self._pos(getattr(val, "pe_ratio", None)) if val is not None else np.nan
         pb_r = self._pos(getattr(val, "pb_ratio", None)) if val is not None else np.nan
         pcf_r = self._pos(getattr(val, "pcf_ratio", None)) if val is not None else np.nan
-        ev_ebitda_r = self._pos(getattr(val, "ev_to_ebitda", None)) if val is not None else np.nan
-        val_fcf_y = self._num(getattr(val, "fcf_yield", None)) if val is not None else np.nan
         val_ey = self._num(getattr(val, "earning_yield", None)) if val is not None else np.nan
 
         ep = (ni_ttm / mcap) if np.isfinite(ni_ttm) else (val_ey if np.isfinite(val_ey) else (1.0 / pe_r if np.isfinite(pe_r) else np.nan))
         ey = ep if is_fin else ((ebit_ttm / ev) if (np.isfinite(ebit_ttm) and np.isfinite(ev)) else np.nan)
-        if not np.isfinite(ey):
-            if (not is_fin) and np.isfinite(ev_ebitda_r):
-                ey = 1.0 / ev_ebitda_r
-            elif np.isfinite(ep):
-                ey = ep
 
         bp = (equity / mcap) if (np.isfinite(equity) and equity > 0) else (1.0 / pb_r if np.isfinite(pb_r) else np.nan)
         fcf_y = ((fcf_ttm / mcap) if is_fin else (fcf_ttm / ev)) if (np.isfinite(fcf_ttm) and (is_fin or np.isfinite(ev))) else np.nan
-        if not np.isfinite(fcf_y) and np.isfinite(val_fcf_y):
-            fcf_y = val_fcf_y
         ocf_y = (ocf_ttm / mcap) if np.isfinite(ocf_ttm) else (1.0 / pcf_r if np.isfinite(pcf_r) else np.nan)
 
         # Quality ratios (V3 clean_quality: GPA, ROE, ROA, CFOA, -dilution + Morningstar ratio fallbacks)
         ta_pos = ta if (np.isfinite(ta) and ta > 0) else np.nan
         gpa = np.nan if is_fin else ((gp_ttm / ta_pos) if (np.isfinite(gp_ttm) and np.isfinite(ta_pos)) else np.nan)
-        neg_equity = bool(np.isfinite(equity) and equity < 0.0)
+        neg_equity = bool(np.isfinite(equity) and equity <= 0.0)
         roe = (ni_ttm / equity) if (np.isfinite(ni_ttm) and np.isfinite(equity) and equity > 0.0) else np.nan
         if not np.isfinite(roe) and not neg_equity:
             roe = self._stmt(op, ("roe",), ("one_year", "value"))
@@ -793,6 +1017,7 @@ class ProjectTridentV3(QCAlgorithm):
         return {
             "symbol": sym,
             "ticker": sym.value,
+            "company_id": str(getattr(f.company_reference, "company_id", None) or sym),
             "sector": str(sec_code),
             "is_fin": is_fin,
             "is_cyc": is_cyc,
@@ -830,6 +1055,19 @@ class ProjectTridentV3(QCAlgorithm):
             "dol_slope": q_feats["dol_slope"],
             "roa_vol_8q": q_feats["roa_vol_8q"],
         }
+
+    def _split_adjusted_shares(self, sym, key: str, shares: float, split_factor: float) -> float:
+        """Reported share counts jump on splits (NVDA 10:1 reads as +900% dilution). Restate each newly reported
+        count on today's split basis once, when first seen; the same count after a later split keeps its basis."""
+        if not (np.isfinite(shares) and shares > 0):
+            return np.nan
+        last = self.share_last.setdefault(sym, {})
+        prev = last.get(key)
+        if prev is not None and abs(shares - prev[0]) <= 1e-9 * prev[0]:
+            return prev[1]
+        sf = split_factor if (np.isfinite(split_factor) and split_factor > 0) else 1.0
+        last[key] = (shares, shares / sf)
+        return shares / sf
 
     def _update_and_get_dilution(self, sym, d_ord: int, sh_dil: float, sh_bas: float) -> float:
         hist = self.share_hist.get(sym)
@@ -874,15 +1112,16 @@ class ProjectTridentV3(QCAlgorithm):
             is_new_q = True
         else:
             last = qh[-1]
-            if period_end_ord is not None and last["pe"] is not None:
-                is_new_q = period_end_ord > last["pe"]
+            if period_end_ord is not None and last["pe"] is not None and period_end_ord > last["pe"]:
+                is_new_q = True
             else:
+                # the vendor date can stay on the annual filing, so a changed TTM figure also opens a new quarter
                 changed = (
                     (np.isfinite(rev_ttm) and np.isfinite(last["rev"]) and abs(rev_ttm - last["rev"]) > 1e-4 * max(abs(last["rev"]), 1.0))
                     or (np.isfinite(ebit_ttm) and np.isfinite(last["ebit"]) and abs(ebit_ttm - last["ebit"]) > 1e-4 * max(abs(last["ebit"]), 1.0))
                 )
                 is_new_q = changed and ((d_ord - last["ord"]) >= 60)
-                if (d_ord - last["ord"]) >= 95:
+                if (period_end_ord is None or last["pe"] is None) and (d_ord - last["ord"]) >= 95:
                     is_new_q = True
 
         if is_new_q and (np.isfinite(ebit_margin) or np.isfinite(roa_ttm) or np.isfinite(rev_ttm)):
@@ -1220,6 +1459,8 @@ class ProjectTridentV3(QCAlgorithm):
     # Daily Close Updates: Strictly Causal Market, GARCH, Shadow & Risk State
     # ------------------------------------------------------------------
     def on_data(self, slice: Slice) -> None:
+        if not self.is_warming_up:
+            self._track_year_return()
         # Update CBOE VIX term structure
         for attr, sym in (("vix_val", self.vix), ("vix9d_val", self.vix9d), ("vix3m_val", self.vix3m)):
             if sym is not None and slice.contains_key(sym) and slice[sym] is not None:
@@ -1325,6 +1566,8 @@ class ProjectTridentV3(QCAlgorithm):
         new_w = {}
         rebal_day = self.shadow_rebalanced_today
         self.shadow_rebalanced_today = False
+        if rebal_day:
+            return self._shadow_rebalance_day(slice)
 
         for s, w in self.shadow_w.items():
             if w <= 0.0:
@@ -1333,12 +1576,9 @@ class ProjectTridentV3(QCAlgorithm):
             if slice.bars.contains_key(s):
                 bar = slice.bars[s]
                 c_now = float(bar.close)
-                o_now = float(bar.open)
                 prev_c = self.shadow_prev_px.get(s)
                 if prev_c is not None and prev_c > 0.0 and c_now > 0.0:
                     r_i = c_now / prev_c - 1.0
-                elif rebal_day and o_now > 0.0 and c_now > 0.0:
-                    r_i = c_now / o_now - 1.0
                 if c_now > 0.0 and math.isfinite(c_now):
                     self.shadow_prev_px[s] = c_now
             r_i = float(np.clip(r_i, -0.95, 5.0))
@@ -1349,6 +1589,38 @@ class ProjectTridentV3(QCAlgorithm):
         if denom > 1e-6 and new_w:
             self.shadow_w = {s: w / denom for s, w in new_w.items()}
         return float(port_ret)
+
+    def _shadow_rebalance_day(self, slice: Slice) -> float:
+        """Rebalance session as in the local simulator: old weights earn close(t-1)->open(t), costs are paid on the
+        traded weight at the open, new weights earn open(t)->close(t)."""
+        def leg(s, use_open_base: bool):
+            if not slice.bars.contains_key(s):
+                return 0.0
+            bar = slice.bars[s]
+            o, c = float(bar.open), float(bar.close)
+            if use_open_base:
+                r = c / o - 1.0 if (o > 0.0 and c > 0.0) else 0.0
+            else:
+                p = self.shadow_prev_px.get(s)
+                r = o / p - 1.0 if (p and o > 0.0) else 0.0
+            return float(np.clip(r, -0.95, 5.0))
+
+        overnight = {s: w * (1.0 + leg(s, False)) for s, w in self.shadow_prev_w.items()}
+        g_on = 1.0 + sum(overnight.values()) - sum(self.shadow_prev_w.values())
+        drifted = {s: v / g_on for s, v in overnight.items()} if g_on > 1e-6 else {}
+        cost = sum(
+            abs(self.shadow_w.get(s, 0.0) - drifted.get(s, 0.0)) * self._cost_rt_bps(s) / 2.0 / 1e4
+            for s in set(self.shadow_w) | set(drifted)
+        )
+        new_w = {s: w * (1.0 + leg(s, True)) for s, w in self.shadow_w.items()}
+        g_id = 1.0 + sum(new_w.values()) - sum(self.shadow_w.values()) - cost
+        if g_id > 1e-6:
+            self.shadow_w = {s: v / g_id for s, v in new_w.items()}
+        for s in self.shadow_w:
+            if slice.bars.contains_key(s) and float(slice.bars[s].close) > 0.0:
+                self.shadow_prev_px[s] = float(slice.bars[s].close)
+        self.shadow_prev_w = {}
+        return float(max(g_on, 0.0) * g_id - 1.0)
 
     def _update_causal_risk_state(self, r_u: float, r_spy: float, r_iwm: float) -> None:
         """Advance all causal Layer 2 (S_port) and Layer 3 (EWMA vols, rolling beta, CPPI) for session t+1."""
@@ -1519,6 +1791,7 @@ class ProjectTridentV3(QCAlgorithm):
             self.w_spy_cm = reb["w_spy_cm"]
             self.w_iwm_cm = reb["w_iwm_cm"]
             self.last_rebalance_month = reb["month_key"]
+            self.tier_by_symbol = reb["tiers"]
             self.held_target_symbols = set(self.base_targets.keys())
 
             g_target, hedges_for = self._compute_target_scale_and_hedges(self.w_spy_cm, self.w_iwm_cm)
@@ -1527,9 +1800,12 @@ class ProjectTridentV3(QCAlgorithm):
             h_spy, h_iwm = hedges_for(self.held_scale)
 
             # Reset shadow unscaled book to base_targets at rebalance open & seed prior adjusted closes
+            self.shadow_prev_w = self.shadow_w
             self.shadow_w = dict(self.base_targets)
             self.shadow_rebalanced_today = True
             for s in self.base_targets:
+                if s in self.shadow_prev_w and s in self.shadow_prev_px:
+                    continue
                 pbuf = self.px_hist.get(s)
                 if pbuf and pbuf[-1][1] > 0.0:
                     self.shadow_prev_px[s] = float(pbuf[-1][1])
@@ -1542,12 +1818,36 @@ class ProjectTridentV3(QCAlgorithm):
             self.rebalance_count += 1
             bil_tgt = self._compute_safe_bil_weight(sum(target_longs.values()), h_spy + h_iwm)
             self._diag_stats.append((reb["n_eligible"], self.held_scale, h_iwm, bil_tgt, self.sigma_alpha_iwm, self.beta_iwm))
+            for k, v in reb.get("funnel_dict", {}).items():
+                self._funnel_sum[k] = self._funnel_sum.get(k, 0) + v
+            for i, c in enumerate(reb.get("cap_counts", (0, 0, 0))):
+                self._cap_mix_sum[i] += c
+            self._publish_diag_stats()
+            if self.time.year not in self._p1_years:
+                # Factor coverage at the year's first rebalance (runtime stats are cut at 200 characters)
+                self._p1_years.add(self.time.year)
+                try:
+                    self.set_runtime_statistic(
+                        f"P1 {self.time.year}",
+                        f"elig={reb['n_eligible']} {reb['p1_diag']} LMS={reb['cap_mix']}"[:200],
+                    )
+                except Exception as e:
+                    self.debug(f"p1 stat error: {e}")
+            if self.publish_books:
+                try:
+                    yr = self.time.year
+                    names = " ".join(s.value for s, _ in sorted(self.base_targets.items(), key=lambda kv: -kv[1]))
+                    self._books.setdefault(yr, []).append(f"{self.time.month:02d}:{names}")
+                    self.set_runtime_statistic(f"Book {yr}", " | ".join(self._books[yr]))
+                except Exception as e:
+                    self.debug(f"book stat error: {e}")
             if self.rebalance_count <= 2 or self.time.month == 1:
                 self.debug(
                     f"Rebalance #{self.rebalance_count} {self.time.date()} | elig={reb['n_eligible']} "
                     f"{reb['p1_diag']} L/M/S={reb['cap_mix']} g={self.held_scale:.2f} "
                     f"hSPY={h_spy:.2f} hIWM={h_iwm:.2f} BIL={bil_tgt:.2f} beta={self.beta_iwm:.2f} sigA={self.sigma_alpha_iwm:.3f}"
                 )
+                self.debug(f"Universe funnel {self.time.date()} | {reb['funnel']}")
             self._plot_diagnostics(h_spy, h_iwm)
             return
 
@@ -1588,9 +1888,9 @@ class ProjectTridentV3(QCAlgorithm):
                 if (cur_long_w + cur_h_spy + cur_h_iwm + cur_bil) > self.max_total_gross_with_sweep + 0.05:
                     safe_bil = self._compute_safe_bil_weight(cur_long_w, cur_h_spy + cur_h_iwm)
                     if safe_bil <= 1e-6:
-                        self.liquidate(self.cash_etf)
+                        self._order_to_weight(self.cash_etf, 0.0)
                     elif safe_bil < cur_bil - 0.02:
-                        self.set_holdings(self.cash_etf, safe_bil)
+                        self._order_to_weight(self.cash_etf, safe_bil)
 
         self._plot_diagnostics(h_spy, h_iwm)
 
@@ -1615,6 +1915,26 @@ class ProjectTridentV3(QCAlgorithm):
     # ------------------------------------------------------------------
     # 3-Phase Margin-Safe Execution: (1) Sells/Reductions -> (2) Core -> (3) BIL
     # ------------------------------------------------------------------
+    def _can_trade(self, sym) -> bool:
+        if not self.securities.contains_key(sym):
+            return False
+        sec = self.securities[sym]
+        return bool(sec.is_tradable) and not sec.is_delisted and float(sec.price) > 0.0
+
+    def _order_to_weight(self, sym, target_w: float) -> None:
+        """Market-on-open order for the share difference to target_w x equity (fills at the official open, like the
+        local simulator). Merged/halted names are skipped; LEAN settles a delisted holding itself."""
+        if not self._can_trade(sym):
+            return
+        self.transactions.cancel_open_orders(sym)
+        held = int(self.portfolio[sym].quantity)
+        if target_w == 0.0:
+            qty = -held
+        else:
+            qty = int(target_w * float(self.portfolio.total_portfolio_value) / float(self.securities[sym].price)) - held
+        if qty != 0:
+            self.market_on_open_order(sym, qty)
+
     def _execute_portfolio(
         self, target_longs: dict, h_spy: float, h_iwm: float, force_hedge: bool, is_rebalance: bool
     ) -> None:
@@ -1623,7 +1943,7 @@ class ProjectTridentV3(QCAlgorithm):
         # Keep only tradeable symbols with valid seeded prices
         clean_longs = {}
         for s, w in target_longs.items():
-            if self.securities.contains_key(s) and self.securities[s].price > 0.0:
+            if self._can_trade(s):
                 clean_longs[s] = float(w)
         # Re-normalize slightly if a single symbol lacked data on rebalance day
         if is_rebalance and clean_longs and len(clean_longs) < len(target_longs):
@@ -1641,16 +1961,16 @@ class ProjectTridentV3(QCAlgorithm):
         for kvp in self.portfolio:
             s = kvp.key
             if kvp.value.invested and s not in self.reserved_symbols and s not in clean_longs:
-                self.liquidate(s)
+                self._order_to_weight(s, 0.0)
 
         # Reduce BIL first if we need margin/cash for core portfolio
         if self.cash_etf is not None and self.securities.contains_key(self.cash_etf):
             cur_bil = float(self.portfolio[self.cash_etf].holdings_value) / eq
             if cur_bil > target_bil + self.SWEEP_DEADBAND or (target_bil <= 1e-6 and cur_bil > 0.001):
                 if target_bil <= 1e-6:
-                    self.liquidate(self.cash_etf)
+                    self._order_to_weight(self.cash_etf, 0.0)
                 else:
-                    self.set_holdings(self.cash_etf, target_bil)
+                    self._order_to_weight(self.cash_etf, target_bil)
 
         # Cover/reduce excess short hedges first
         self._apply_hedge_leg(self.spy, h_spy, eq, force_hedge, reduce_only=True)
@@ -1663,13 +1983,13 @@ class ProjectTridentV3(QCAlgorithm):
             clipped_w = self._adv_clipped_weight(s, cur_w, target_w, eq)
             dw = clipped_w - cur_w
             if dw <= -self.EQUITY_TRADE_MIN_DW:
-                self.set_holdings(s, clipped_w)
+                self._order_to_weight(s, clipped_w)
             elif dw >= self.EQUITY_TRADE_MIN_DW:
                 buys.append((s, clipped_w))
 
         # --- Phase B: Core Strategy Buys & Short Hedge Increases ---
         for s, clipped_w in buys:
-            self.set_holdings(s, clipped_w)
+            self._order_to_weight(s, clipped_w)
 
         self._apply_hedge_leg(self.spy, h_spy, eq, force_hedge, reduce_only=False)
         self._apply_hedge_leg(self.iwm, h_iwm, eq, force_hedge, reduce_only=False)
@@ -1678,7 +1998,7 @@ class ProjectTridentV3(QCAlgorithm):
         if self.cash_etf is not None and self.securities.contains_key(self.cash_etf) and self.securities[self.cash_etf].price > 0.0:
             cur_bil = float(self.portfolio[self.cash_etf].holdings_value) / eq
             if target_bil > cur_bil + self.SWEEP_DEADBAND:
-                self.set_holdings(self.cash_etf, target_bil)
+                self._order_to_weight(self.cash_etf, target_bil)
 
     def _execute_hedge_and_sweep(self, h_spy: float, h_iwm: float, force_hedge: bool) -> None:
         eq = max(float(self.portfolio.total_portfolio_value), 1.0)
@@ -1693,9 +2013,9 @@ class ProjectTridentV3(QCAlgorithm):
             cur_bil = float(self.portfolio[self.cash_etf].holdings_value) / eq
             if cur_bil > target_bil + self.SWEEP_DEADBAND or (target_bil <= 1e-6 and cur_bil > 0.001):
                 if target_bil <= 1e-6:
-                    self.liquidate(self.cash_etf)
+                    self._order_to_weight(self.cash_etf, 0.0)
                 else:
-                    self.set_holdings(self.cash_etf, target_bil)
+                    self._order_to_weight(self.cash_etf, target_bil)
 
         self._apply_hedge_leg(self.spy, h_spy, eq, force_hedge, reduce_only=True)
         self._apply_hedge_leg(self.iwm, h_iwm, eq, force_hedge, reduce_only=True)
@@ -1705,7 +2025,7 @@ class ProjectTridentV3(QCAlgorithm):
         if self.cash_etf is not None and self.securities.contains_key(self.cash_etf) and self.securities[self.cash_etf].price > 0.0:
             cur_bil = float(self.portfolio[self.cash_etf].holdings_value) / eq
             if target_bil > cur_bil + self.SWEEP_DEADBAND:
-                self.set_holdings(self.cash_etf, target_bil)
+                self._order_to_weight(self.cash_etf, target_bil)
 
     def _apply_hedge_leg(self, sym, target_short_w: float, eq: float, force: bool, reduce_only: bool) -> None:
         if not self.securities.contains_key(sym) or self.securities[sym].price <= 0.0:
@@ -1718,12 +2038,12 @@ class ProjectTridentV3(QCAlgorithm):
             return
         if target_short_w <= 1e-6:
             if reduce_only and abs(cur_w) > 1e-4:
-                self.liquidate(sym)
+                self._order_to_weight(sym, 0.0)
             return
         if reduce_only and diff < -0.0025:
-            self.set_holdings(sym, -target_short_w)
+            self._order_to_weight(sym, -target_short_w)
         elif (not reduce_only) and diff > 0.0025:
-            self.set_holdings(sym, -target_short_w)
+            self._order_to_weight(sym, -target_short_w)
 
     def _compute_safe_bil_weight(self, long_w: float, hedge_w: float) -> float:
         """Sweep idle cash/short collateral into BIL/SHV while preserving positive cash & margin cushion."""
@@ -1740,7 +2060,51 @@ class ProjectTridentV3(QCAlgorithm):
             return cur_w + float(np.clip(target_w - cur_w, -max_dw, max_dw))
         return float(target_w)
 
+    def _track_year_return(self) -> None:
+        yr = self.time.year
+        eq = float(self.portfolio.total_portfolio_value)
+        if self._year_start_yr is None:
+            self._year_start_yr, self._year_start_eq = yr, eq
+        elif yr != self._year_start_yr:
+            if self._year_start_eq and self._year_start_eq > 0:
+                self._year_rets.append((self._year_start_yr, eq / self._year_start_eq - 1.0))
+            self._year_start_yr, self._year_start_eq = yr, eq
+
+    def _publish_diag_stats(self, final: bool = False) -> None:
+        """Shows the diagnostics in the backtest's runtime statistics bar, so no log hunting is needed."""
+        try:
+            n = len(self._diag_stats)
+            if n == 0:
+                return
+            arr = np.array(self._diag_stats, dtype=float)
+            fs = self._funnel_sum
+            avg = lambda k: f"{fs.get(k, 0) / n:.0f}"
+            self.set_runtime_statistic("Avg eligible", f"{arr[:,0].mean():.0f}")
+            self.set_runtime_statistic(
+                "Funnel avg",
+                f"fine {avg('fine')} nonUS {avg('non_us')} notCommon {avg('not_common')} ADR {avg('adr')} "
+                f"shell {avg('shell')} CEF {avg('closed_end')} noMcap {avg('no_mcap')} "
+                f"shortHist {avg('short_hist')} lowADV {avg('low_adv')} 2ndClass {avg('second_class')}",
+            )
+            cm = self._cap_mix_sum
+            self.set_runtime_statistic("Avg L/M/S held", f"{cm[0]/n:.0f}/{cm[1]/n:.0f}/{cm[2]/n:.0f}")
+            self.set_runtime_statistic("Avg gross g", f"{arr[:,1].mean():.2f}")
+            self.set_runtime_statistic("Avg BIL", f"{arr[:,3].mean():.2f}")
+            if self._year_rets:
+                self.set_runtime_statistic("Year returns", " ".join(f"{y % 100:02d}:{r*100:+.1f}" for y, r in self._year_rets))
+        except Exception as e:
+            if final:
+                self.debug(f"diag stats error: {e}")
+
     def on_end_of_algorithm(self) -> None:
+        if self._year_start_eq and self._year_start_eq > 0:
+            self._year_rets.append((self._year_start_yr, float(self.portfolio.total_portfolio_value) / self._year_start_eq - 1.0))
+        self._publish_diag_stats(final=True)
+        if self._funnel_sum:
+            n = max(len(self._diag_stats), 1)
+            self.debug("Funnel average per rebalance | " + " ".join(f"{k}={v / n:.0f}" for k, v in self._funnel_sum.items()))
+        if self._year_rets:
+            self.debug("Year returns | " + " ".join(f"{y}:{r*100:+.1f}%" for y, r in self._year_rets))
         if self._diag_stats:
             arr = np.array(self._diag_stats, dtype=float)
             self.debug(
