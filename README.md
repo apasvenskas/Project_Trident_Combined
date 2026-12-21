@@ -2,6 +2,18 @@
 
 Self-contained QuantConnect LEAN implementation of **Project Trident V3 (Amendment A3)**, defaulting to the beta-neutral flagship **`V3_2_Primary_IWM_Neutral`** with all 8 V3 mandate books switchable via QuantConnect Project Parameters.
 
+## December 21 2026: native Morningstar rolling 4-quarter TTM fix
+
+Local A/B testing against the research FMP dataset revealed that most of the gap between QuantConnect Morningstar (~4.9% CAGR) and the local replay (~7.8% CAGR) came from a single period-alignment bug rather than missing FMP data:
+
+1. **Rolling 4-quarter TTM instead of annual-only `.twelve_months`.** QuantConnect's Morningstar `FinancialStatements.*.TwelveMonths` field is the annual 10-K period (updated once a year), not a rolling 4-quarter TTM—and falling back to `.value` silently leaked 3M/6M/9M periods into the same cross-section. On local V3 data, switching from rolling 4Q TTM to annual 10-K-only flows alone dropped `V3_2` from **8.89% CAGR (1.10 Sharpe)** to **6.51% CAGR (0.83 Sharpe)** (`-18.6 bp/mo`, accounting for most of the `-23 bp/mo` cloud gap).
+   - **Fix:** `main.py` now accumulates standalone `three_months` quarters and `six_months` / `nine_months` / `twelve_months` YTD/FY snapshots per symbol (during warm-up and monthly selection) using strict single-period reads (never leaking `.value`), derives missing standalone quarters (including YTD-only cash flows and Q4 when `.three_months` stays on Q3), and falls back to the YTD identity (`FY_prev + YTD_curr - YTD_prev`) before using clean annual 12M only when fewer than 4 quarters exist.
+   - `revenue_growth` and quarterly history (`q_hist`) now use the reconstructed rolling 4Q TTM and quarterly `period_ending_date`, with a signature-based fallback if Morningstar omits period-specific dates.
+2. **Source-consistent YoY dilution.** Share counts are now tracked in separate per-source histories (`er_d`, `er_b`, `bs`, `cp`) so switching between `diluted_average_shares`, `ordinary_shares_number`, and `shares_outstanding` never creates fake dilution spikes or false buybacks.
+3. **Tighter quarterly staleness.** Native Morningstar mode now flags filings stale at `220` days (aligned with the local V3 200-day `period_end` cutoff plus monthly sync cushion) instead of `420` days.
+4. **New runtime diagnostic:** `TTM src q4/ytd/ann/na` reports the average per-rebalance share of stocks backed by rolling 4Q/fresh 10-K (`q4`), YTD identity (`ytd`), annual-only fallback (`ann`), or missing (`na`).
+5. **No FMP required.** `fundamentals=morningstar` (default) is now self-contained; `fundamentals=fmp` remains supported unchanged as an optional override.
+
 ## December 20 2026: fixes after the 5.0% CAGR cloud run
 
 Checked against LEAN's public source and by replaying this file on the local research data.

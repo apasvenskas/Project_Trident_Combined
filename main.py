@@ -128,6 +128,8 @@ class ProjectTridentV3(QCAlgorithm):
     LARGE_CAP_MIN = 10e9
     SMALL_CAP_MAX = 2e9
     FUND_STALE_FILE_DAYS = 420
+    FUND_STALE_QUARTER_DAYS = 220       # aligned with local V3 200d period_end cutoff + monthly sync cushion
+    FLOW_KEYS = ("rev", "ebit", "ebitda", "gp", "ni", "int_exp", "ocf", "fcf")
     WARMUP_SESSIONS = 800               # ~3y of price + statement history before the first trade
     OPEN_ORDER_LEAD_MIN = 20            # orders go out pre-open as market-on-open, filling at the official open
 
@@ -346,8 +348,11 @@ class ProjectTridentV3(QCAlgorithm):
         self.dv_hist = {}           # Symbol -> deque[dollar_volume] maxlen=25
         self.last_seen_ord = {}     # Symbol -> date_ord for periodic stale pruning
         self.q_hist = {}            # Symbol -> deque[dict] maxlen=16 (deduplicated quarters)
-        self.share_hist = {}        # Symbol -> deque[(date_ord, split-adj shares_dil, split-adj shares_basic)]
-        self.share_last = {}        # Symbol -> {"d"|"b": (as-reported shares, split-adjusted shares)}
+        self.flow_q = {}            # Symbol -> dict[pe_ord, dict[flow_key, float]] (standalone quarterly flows)
+        self.flow_ytd = {}          # Symbol -> dict[(pe_ord, months), dict[flow_key, float]] (6m/9m/12m YTD/FY)
+        self.flow_meta = {}         # Symbol -> dict (signatures & synthetic period-end tracking for Morningstar)
+        self.share_hist = {}        # Symbol -> dict[source_tag, deque[(date_ord, split-adj shares)]]
+        self.share_last = {}        # Symbol -> dict[source_tag, (as-reported shares, split-adjusted shares)]
         self._warm_month = None     # last month whose statements were recorded during warm-up
         self.funnel = {}            # universe filter counts of the latest selection
         self.last_eligible_symbols = set()
@@ -412,6 +417,7 @@ class ProjectTridentV3(QCAlgorithm):
         self.hedge_trade_count = 0
         self._diag_stats = []
         self._funnel_sum = {}
+        self._ttm_src_sum = {"q4": 0, "ytd": 0, "ann": 0, "miss": 0}
         self._cap_mix_sum = [0, 0, 0]
         self._year_start_eq = None
         self._year_start_yr = None
@@ -504,6 +510,9 @@ class ProjectTridentV3(QCAlgorithm):
                 dv_hist.pop(s, None)
                 seen_map.pop(s, None)
                 self.q_hist.pop(s, None)
+                self.flow_q.pop(s, None)
+                self.flow_ytd.pop(s, None)
+                self.flow_meta.pop(s, None)
                 self.share_hist.pop(s, None)
                 self.share_last.pop(s, None)
 
@@ -785,6 +794,10 @@ class ProjectTridentV3(QCAlgorithm):
             "tiers": {row["symbol"]: row["cap_tier"] for row in records},
             "funnel": " ".join(f"{k}={v}" for k, v in fun.items()),
             "funnel_dict": dict(fun),
+            "ttm_src": {
+                k: sum(1 for row in records if row.get("ttm_src") == k)
+                for k in ("q4", "ytd", "ann", "miss")
+            },
             "cap_counts": (n_l, n_m, n_s),
             "n_eligible": len(records),
             "p1_diag": p1_diag,
@@ -842,6 +855,300 @@ class ProjectTridentV3(QCAlgorithm):
             return "closed_end"
         return ""
 
+    def _extract_period_flows(self, inc, cf, per: str) -> dict:
+        """Strictly extract all flow metrics for a single Morningstar reporting period (never leaks .value)."""
+        rev = self._stmt_period(inc, ("total_revenue", "operating_revenue"), per, allow_zero=False)
+        ebit = self._stmt_period(inc, ("operating_income", "total_operating_income_as_reported", "ebit"), per)
+        ebitda = self._stmt_period(inc, ("ebitda", "normalized_ebitda"), per)
+        gp = self._stmt_period(inc, ("gross_profit",), per)
+        if not np.isfinite(gp) and np.isfinite(rev):
+            cor = self._stmt_period(inc, ("cost_of_revenue",), per)
+            if np.isfinite(cor):
+                gp = rev - cor
+        ni = self._stmt_period(
+            inc, ("net_income", "net_income_common_stockholders", "net_income_continuous_operations"), per
+        )
+        # Keep raw sign here; sum across 4 quarters first, then take abs() on the TTM total.
+        int_exp = self._stmt_period(inc, ("interest_expense", "interest_expense_non_operating"), per)
+        ocf = self._stmt_period(cf, ("operating_cash_flow", "cash_flow_from_continuing_operating_activities"), per)
+        fcf = self._stmt_period(cf, ("free_cash_flow",), per)
+        if not np.isfinite(fcf) and np.isfinite(ocf):
+            capex = self._stmt_period(cf, ("capital_expenditure",), per)
+            if np.isfinite(capex):
+                fcf = ocf - abs(capex)
+        return {
+            "rev": rev, "ebit": ebit, "ebitda": ebitda, "gp": gp,
+            "ni": ni, "int_exp": int_exp, "ocf": ocf, "fcf": fcf,
+        }
+
+    def _merge_flow_bucket(self, dst: dict, src: dict) -> None:
+        for k in self.FLOW_KEYS:
+            v = src.get(k, np.nan)
+            if np.isfinite(v):
+                dst[k] = float(v)
+
+    @staticmethod
+    def _has_finite_flow(d: dict) -> bool:
+        return any(np.isfinite(v) for v in d.values())
+
+    def _update_and_get_ttm_morningstar(self, sym, fs, inc, cf, er, d_ord: int):
+        """Causal rolling 4-quarter TTM builder for QuantConnect Morningstar fundamentals.
+
+        Morningstar `.twelve_months` is the annual 10-K period (updated once a year), not a rolling 4Q TTM.
+        This accumulates standalone 3M quarters and 6M/9M/12M YTD/FY filings per symbol, derives missing
+        standalone quarters (including YTD-only cash flows and Q4 when `.three_months` stays on Q3), and
+        returns `(ttm_dict, ni_q, latest_pe_ord, stale, primary_src)`.
+        """
+        f3 = self._extract_period_flows(inc, cf, "three_months")
+        f6 = self._extract_period_flows(inc, cf, "six_months")
+        f9 = self._extract_period_flows(inc, cf, "nine_months")
+        f12 = self._extract_period_flows(inc, cf, "twelve_months")
+
+        fs_pe = getattr(fs, "period_ending_date", None)
+        er_pe = getattr(er, "period_ending_date", None)
+        fs_fd = getattr(fs, "file_date", None)
+        er_fd = getattr(er, "file_date", None)
+
+        pe_by_per = {}
+        for per in ("three_months", "six_months", "nine_months", "twelve_months"):
+            p = self._date_ord(fs_pe, (per,), allow_bare=False)
+            if p is None:
+                p = self._date_ord(er_pe, (per,), allow_bare=False)
+            pe_by_per[per] = p
+        pe3 = pe_by_per["three_months"]
+        pe6 = pe_by_per["six_months"]
+        pe9 = pe_by_per["nine_months"]
+        pe12 = pe_by_per["twelve_months"]
+
+        pe_val = self._date_ord(fs_pe, ("value", "three_months", "twelve_months"), allow_bare=True)
+        if pe_val is None:
+            pe_val = self._date_ord(er_pe, ("value", "three_months", "twelve_months"), allow_bare=True)
+
+        fd_cands = []
+        for obj in (fs_fd, er_fd):
+            for per in ("three_months", "six_months", "nine_months", "twelve_months", "value"):
+                fo = self._date_ord(obj, (per,), allow_bare=False)
+                if fo is not None:
+                    fd_cands.append(fo)
+            fo_bare = self._date_ord(obj, (), allow_bare=True)
+            if fo_bare is not None:
+                fd_cands.append(fo_bare)
+        fd_latest = max(fd_cands) if fd_cands else None
+
+        # Signature-based fallback when Morningstar omits period-specific period_ending_date.<per>
+        meta = self.flow_meta.setdefault(sym, {})
+        changed = {}
+        sig_keys = ("rev", "ebit", "ni", "ocf")
+        for b, fd in (("3m", f3), ("6m", f6), ("9m", f9), ("12m", f12)):
+            if not self._has_finite_flow(fd):
+                changed[b] = False
+                continue
+            sig = tuple(round(fd[k], 2) if np.isfinite(fd[k]) else None for k in sig_keys)
+            if all(v is None for v in sig):
+                sig = tuple(round(fd[k], 2) if np.isfinite(fd[k]) else None for k in self.FLOW_KEYS)
+            prev_sig = meta.get(f"sig_{b}")
+            is_chg = sig != prev_sig
+            changed[b] = is_chg
+            if is_chg:
+                meta[f"sig_{b}"] = sig
+                meta["last_change_ord"] = d_ord
+
+        if pe3 is None and self._has_finite_flow(f3):
+            last_pe = meta.get("last_3m_pe")
+            last_pe_val = meta.get("last_pe_val")
+            pe_val_fresh = pe_val is not None and pe_val != pe12 and pe_val != last_pe_val and pe_val != last_pe
+            if pe_val_fresh:
+                pe3 = pe_val
+                meta["last_3m_seen"] = d_ord
+            elif changed.get("3m") and (d_ord - meta.get("last_3m_seen", -9999)) >= 60:
+                pe3 = min(d_ord, last_pe + 91) if last_pe is not None else (d_ord - 45)
+                meta["last_3m_seen"] = d_ord
+            else:
+                pe3 = last_pe
+        elif pe3 is not None and pe3 != meta.get("last_3m_pe"):
+            meta["last_3m_seen"] = d_ord
+        if pe3 is not None:
+            meta["last_3m_pe"] = pe3
+        if pe_val is not None:
+            meta["last_pe_val"] = pe_val
+
+        if pe12 is None and self._has_finite_flow(f12) and pe_val is not None and (pe3 is None or pe_val != pe3):
+            pe12 = pe_val
+
+        # Store raw YTD / FY and standalone 3M buckets
+        qmap = self.flow_q.setdefault(sym, {})
+        ymap = self.flow_ytd.setdefault(sym, {})
+        for pe_b, months, fd in ((pe6, 6, f6), (pe9, 9, f9), (pe12, 12, f12)):
+            if pe_b is not None and self._has_finite_flow(fd):
+                self._merge_flow_bucket(ymap.setdefault((pe_b, months), {}), fd)
+        if pe3 is not None and self._has_finite_flow(f3):
+            self._merge_flow_bucket(qmap.setdefault(pe3, {}), f3)
+
+        # Derive missing standalone quarters from YTD/FY (YTD-only cash flows & Q4 when 3M stays on Q3)
+        def _closest_q(target_pe: int, lo_gap: int, hi_gap: int, key: str):
+            best_p, best_d = None, 9999
+            for p, d in qmap.items():
+                gap = target_pe - p
+                if lo_gap <= gap <= hi_gap and np.isfinite(d.get(key, np.nan)):
+                    dist = abs(gap - 91)
+                    if dist < best_d:
+                        best_d, best_p = dist, p
+            return best_p
+
+        def _closest_ytd(target_pe: int, months: int, lo_gap: int, hi_gap: int, key: str):
+            best_p, best_d = None, 9999
+            for (p, m), d in ymap.items():
+                if m != months:
+                    continue
+                gap = target_pe - p
+                if lo_gap <= gap <= hi_gap and np.isfinite(d.get(key, np.nan)):
+                    dist = abs(gap - 91)
+                    if dist < best_d:
+                        best_d, best_p = dist, p
+            return best_p
+
+        for k in self.FLOW_KEYS:
+            # Q2 from 6M - Q1
+            if pe6 is not None and np.isfinite(f6[k]) and not np.isfinite(qmap.get(pe6, {}).get(k, np.nan)):
+                p1 = _closest_q(pe6, 70, 115, k)
+                if p1 is not None:
+                    qmap.setdefault(pe6, {})[k] = float(f6[k] - qmap[p1][k])
+            # Q3 from 9M - 6M, else 9M - (Q1 + Q2)
+            if pe9 is not None and np.isfinite(f9[k]) and not np.isfinite(qmap.get(pe9, {}).get(k, np.nan)):
+                p6 = _closest_ytd(pe9, 6, 70, 115, k)
+                if p6 is not None:
+                    qmap.setdefault(pe9, {})[k] = float(f9[k] - ymap[(p6, 6)][k])
+                else:
+                    p2 = _closest_q(pe9, 70, 115, k)
+                    p1 = _closest_q(p2, 70, 115, k) if p2 is not None else None
+                    if p1 is not None and p2 is not None:
+                        qmap.setdefault(pe9, {})[k] = float(f9[k] - (qmap[p1][k] + qmap[p2][k]))
+            # Q4 from 12M - 9M, else 12M - (Q1 + Q2 + Q3)
+            if pe12 is not None and np.isfinite(f12[k]) and not np.isfinite(qmap.get(pe12, {}).get(k, np.nan)):
+                p9 = _closest_ytd(pe12, 9, 70, 115, k)
+                if p9 is not None:
+                    qmap.setdefault(pe12, {})[k] = float(f12[k] - ymap[(p9, 9)][k])
+                else:
+                    ps = [p for p in sorted(qmap) if p < pe12 and np.isfinite(qmap[p].get(k, np.nan))]
+                    if len(ps) >= 3:
+                        p1, p2, p3 = ps[-3], ps[-2], ps[-1]
+                        if (
+                            60 <= (p2 - p1) <= 125
+                            and 60 <= (p3 - p2) <= 125
+                            and 60 <= (pe12 - p3) <= 125
+                            and 245 <= (pe12 - p1) <= 310
+                        ):
+                            qmap.setdefault(pe12, {})[k] = float(
+                                f12[k] - (qmap[p1][k] + qmap[p2][k] + qmap[p3][k])
+                            )
+
+        # Bound per-symbol cache sizes
+        if len(qmap) > 20:
+            for old_p in sorted(qmap)[:-20]:
+                del qmap[old_p]
+        if len(ymap) > 16:
+            for old_k in sorted(ymap)[:-16]:
+                del ymap[old_k]
+
+        latest_q_pe = max(qmap.keys()) if qmap else None
+        all_pes = [p for p in (latest_q_pe, pe3, pe6, pe9, pe12) if p is not None]
+        latest_pe = max(all_pes) if all_pes else None
+
+        last_change = meta.get("last_change_ord")
+        stale = False
+        if (
+            latest_pe is not None and (d_ord - latest_pe) > self.FUND_STALE_QUARTER_DAYS
+            and (fd_latest is None or (d_ord - fd_latest) > self.FUND_STALE_QUARTER_DAYS)
+            and (last_change is None or (d_ord - last_change) > self.FUND_STALE_QUARTER_DAYS)
+        ):
+            stale = True
+        elif (
+            fd_latest is not None and (d_ord - fd_latest) > self.FUND_STALE_FILE_DAYS
+            and (last_change is None or (d_ord - last_change) > self.FUND_STALE_QUARTER_DAYS)
+        ):
+            stale = True
+
+        if stale:
+            return {k: np.nan for k in self.FLOW_KEYS}, np.nan, latest_pe, True, "miss"
+
+        ytd_cands = sorted(
+            [(pe, m, fd) for pe, m, fd in ((pe9, 9, f9), (pe6, 6, f6), (pe3, 3, f3)) if pe is not None],
+            key=lambda x: x[0],
+            reverse=True,
+        )
+        ttm = {}
+        srcs = {}
+        for k in self.FLOW_KEYS:
+            val, src = np.nan, "miss"
+            # 1. Fresh 10-K (Q4)
+            if pe12 is not None and np.isfinite(f12[k]) and (latest_pe is None or pe12 >= latest_pe - 15):
+                val, src = float(f12[k]), "q4"
+            # 2. Exact rolling 4-quarter sum
+            if src == "miss":
+                p_list = [p for p in sorted(qmap) if np.isfinite(qmap[p].get(k, np.nan))]
+                if len(p_list) >= 4:
+                    p0, p1, p2, p3 = p_list[-4], p_list[-3], p_list[-2], p_list[-1]
+                    if (
+                        245 <= (p3 - p0) <= 310
+                        and 60 <= (p1 - p0) <= 125
+                        and 60 <= (p2 - p1) <= 125
+                        and 60 <= (p3 - p2) <= 125
+                        and (latest_pe is None or (latest_pe - p3) <= 120)
+                    ):
+                        val = float(qmap[p0][k] + qmap[p1][k] + qmap[p2][k] + qmap[p3][k])
+                        src = "q4"
+            # 3. YTD TTM identity: FY_prev + YTD_curr - YTD_prev
+            if src == "miss":
+                for pe_c, m_c, fd_c in ytd_cands:
+                    if not np.isfinite(fd_c[k]):
+                        continue
+                    if latest_pe is not None and pe_c < latest_pe - 15:
+                        continue
+                    best_fy, best_fy_d = None, 9999
+                    exp_fy_gap = int(round(m_c * 30.44))
+                    for (p_fy, m_fy), d_fy in ymap.items():
+                        if m_fy != 12 or not np.isfinite(d_fy.get(k, np.nan)):
+                            continue
+                        if (pe_c - 310) <= p_fy < (pe_c - 50):
+                            dist = abs((pe_c - p_fy) - exp_fy_gap)
+                            if dist < best_fy_d:
+                                best_fy_d, best_fy = dist, p_fy
+                    if best_fy is None:
+                        continue
+                    prev_val = np.nan
+                    best_prev_d = 9999
+                    if m_c in (6, 9):
+                        for (p_pr, m_pr), d_pr in ymap.items():
+                            if m_pr != m_c or not np.isfinite(d_pr.get(k, np.nan)):
+                                continue
+                            age = pe_c - p_pr
+                            if 330 <= age <= 400 and abs(age - 365) < best_prev_d:
+                                best_prev_d = abs(age - 365)
+                                prev_val = d_pr[k]
+                    else:
+                        for p_pr, d_pr in qmap.items():
+                            if not np.isfinite(d_pr.get(k, np.nan)):
+                                continue
+                            age = pe_c - p_pr
+                            if 330 <= age <= 400 and abs(age - 365) < best_prev_d:
+                                best_prev_d = abs(age - 365)
+                                prev_val = d_pr[k]
+                    if np.isfinite(prev_val):
+                        val = float(ymap[(best_fy, 12)][k] + fd_c[k] - prev_val)
+                        src = "ytd"
+                        break
+            # 4. Clean annual 12M fallback (ONLY when <4Q buffered; never .value / 3M)
+            if src == "miss" and np.isfinite(f12[k]) and (pe12 is None or (d_ord - pe12) <= self.FUND_STALE_FILE_DAYS):
+                val, src = float(f12[k]), "ann"
+            ttm[k] = val
+            srcs[k] = src
+
+        ni_q = qmap[latest_q_pe].get("ni", np.nan) if latest_q_pe is not None else f3.get("ni", np.nan)
+        primary_src = srcs["ebit"]
+        if primary_src == "miss":
+            primary_src = srcs["rev"] if srcs["rev"] != "miss" else srcs["ni"]
+        return ttm, float(ni_q) if np.isfinite(ni_q) else np.nan, latest_pe, False, primary_src
+
     def _extract_fundamental_row(self, f, sym, mcap: float, cap_tier: str, d_ord: int, now_dt) -> dict:
         ac = f.asset_classification
         sec_code = self._int_code(getattr(ac, "morningstar_sector_code", None))
@@ -863,105 +1170,132 @@ class ProjectTridentV3(QCAlgorithm):
         op = f.operation_ratios
         val = getattr(f, "valuation_ratios", None)
         cp = getattr(f, "company_profile", None)
+        is_fmp = isinstance(f, FmpFundamental)
+        split_f = self._num(getattr(f, "split_factor", None))
 
-        # Track filing date for quarterly deduplication; only mark stale on dead filings (>420d old)
-        # (Morningstar period_ending_date.value often reflects annual 10-K FYE up to 365+ days old)
-        stale = False
-        period_end_ord = None
-        for dt_attr in ("file_date", "period_ending_date"):
-            dt_obj = getattr(fs, dt_attr, None)
-            if dt_obj is None:
-                continue
-            dt_val = None
-            for per in ("three_months", "value", "twelve_months"):
-                cand_dt = getattr(dt_obj, per, None)
-                if cand_dt is not None and hasattr(cand_dt, "year") and cand_dt.year >= 2000:
-                    dt_val = cand_dt
+        if is_fmp:
+            # Preserve the exact FMP snapshot extraction path bit-for-bit
+            stale = False
+            period_end_ord = None
+            for dt_attr in ("file_date", "period_ending_date"):
+                dt_obj = getattr(fs, dt_attr, None)
+                if dt_obj is None:
+                    continue
+                dt_val = None
+                for per in ("three_months", "value", "twelve_months"):
+                    cand_dt = getattr(dt_obj, per, None)
+                    if cand_dt is not None and hasattr(cand_dt, "year") and cand_dt.year >= 2000:
+                        dt_val = cand_dt
+                        break
+                if dt_val is None and hasattr(dt_obj, "year") and dt_obj.year >= 2000:
+                    dt_val = dt_obj
+                if dt_val is not None:
+                    dt_date = dt_val.date() if hasattr(dt_val, "date") else dt_val
+                    if period_end_ord is None:
+                        period_end_ord = dt_date.toordinal()
+                    if dt_attr == "file_date" and (now_dt.date() - dt_date).days > self.FUND_STALE_FILE_DAYS:
+                        stale = True
                     break
-            if dt_val is None and hasattr(dt_obj, "year") and dt_obj.year >= 2000:
-                dt_val = dt_obj
-            if dt_val is not None:
-                dt_date = dt_val.date() if hasattr(dt_val, "date") else dt_val
-                if period_end_ord is None:
-                    period_end_ord = dt_date.toordinal()
-                if dt_attr == "file_date" and (now_dt.date() - dt_date).days > self.FUND_STALE_FILE_DAYS:
-                    stale = True
-                break
 
-        ttm_periods = ("twelve_months", "value")
-        bs_periods = ("value", "three_months", "twelve_months")
+            ttm_periods = ("twelve_months", "value")
+            bs_periods = ("value", "three_months", "twelve_months")
+            ttm_src = "fmp"
+            if stale:
+                ebit_ttm = ebitda_ttm = gp_ttm = ni_ttm = rev_ttm = int_exp = np.nan
+                ni_q = ocf_ttm = fcf_ttm = ta = equity = total_debt = cash_sti = np.nan
+                shares_dil = shares_basic = np.nan
+            else:
+                rev_ttm = self._stmt(inc, ("total_revenue", "operating_revenue"), ttm_periods, allow_zero=False)
+                ebit_ttm = self._stmt(inc, ("operating_income", "total_operating_income_as_reported", "ebit"), ttm_periods)
+                ebitda_ttm = self._stmt(inc, ("ebitda", "normalized_ebitda"), ttm_periods)
+                gp_ttm = self._stmt(inc, ("gross_profit",), ttm_periods)
+                ni_ttm = self._stmt(inc, ("net_income", "net_income_common_stockholders", "net_income_continuous_operations"), ttm_periods)
+                ni_q = self._stmt(inc, ("net_income",), ("three_months",))
+                int_exp_raw = self._stmt(inc, ("interest_expense", "interest_expense_non_operating"), ttm_periods)
+                int_exp = abs(int_exp_raw) if np.isfinite(int_exp_raw) else np.nan
+                ocf_ttm = self._stmt(cf, ("operating_cash_flow", "cash_flow_from_continuing_operating_activities"), ttm_periods)
+                fcf_ttm = self._stmt(cf, ("free_cash_flow",), ttm_periods)
+                ta = self._stmt(bs, ("total_assets",), bs_periods, allow_zero=False)
+                equity = self._stmt(bs, ("stockholders_equity", "common_stock_equity", "total_equity_gross_minority_interest"), bs_periods, allow_zero=False)
+                total_debt = self._stmt(bs, ("total_debt",), bs_periods)
+                cash_sti = self._stmt(bs, ("cash_cash_equivalents_and_short_term_investments", "cash_and_cash_equivalents"), bs_periods)
+                shares_dil = self._stmt(er, ("diluted_average_shares",), ("three_months", "value", "twelve_months"), allow_zero=False)
+                shares_basic = self._stmt(er, ("basic_average_shares",), ("three_months", "value", "twelve_months"), allow_zero=False)
+                if not (np.isfinite(shares_basic) and shares_basic > 0):
+                    shares_basic = shares_dil
 
-        if stale:
-            ebit_ttm = ebitda_ttm = gp_ttm = ni_ttm = rev_ttm = int_exp = np.nan
-            ni_q = ocf_ttm = fcf_ttm = ta = equity = total_debt = cash_sti = np.nan
-            shares_dil = shares_basic = np.nan
+            dilution_yoy = self._update_and_get_dilution_by_source(
+                sym, d_ord,
+                [
+                    ("fmp_d", self._split_adjusted_shares(sym, "fmp_d", shares_dil, split_f)),
+                    ("fmp_b", self._split_adjusted_shares(sym, "fmp_b", shares_basic, split_f)),
+                ],
+            )
+            rev_g_yoy = self._stmt(op, ("revenue_growth",), ("one_year", "value"))
         else:
-            rev_ttm = self._stmt(inc, ("total_revenue", "operating_revenue"), ttm_periods, allow_zero=False)
-            # Local "ebit" is FMP operatingIncome; Morningstar "ebit" adds non-operating items, so it is the last resort
-            ebit_ttm = self._stmt(inc, ("operating_income", "total_operating_income_as_reported", "ebit"), ttm_periods)
-            if not np.isfinite(ebit_ttm) and np.isfinite(rev_ttm):
-                op_m = self._stmt(op, ("operation_margin",), ("one_year", "value"))
-                if np.isfinite(op_m):
-                    ebit_ttm = rev_ttm * op_m
-
-            ebitda_ttm = self._stmt(inc, ("ebitda", "normalized_ebitda"), ttm_periods)
-            gp_ttm = self._stmt(inc, ("gross_profit",), ttm_periods)
-            if not np.isfinite(gp_ttm) and np.isfinite(rev_ttm):
-                cor = self._stmt(inc, ("cost_of_revenue",), ttm_periods)
-                if np.isfinite(cor):
-                    gp_ttm = rev_ttm - cor
-                else:
+            # Native QuantConnect Morningstar: rolling 4-quarter TTM + source-consistent dilution + 220d staleness
+            ttm, ni_q, period_end_ord, stale, ttm_src = self._update_and_get_ttm_morningstar(
+                sym, fs, inc, cf, er, d_ord
+            )
+            bs_periods = ("three_months", "value", "twelve_months")
+            if stale:
+                ebit_ttm = ebitda_ttm = gp_ttm = ni_ttm = rev_ttm = int_exp = np.nan
+                ocf_ttm = fcf_ttm = ta = equity = total_debt = cash_sti = np.nan
+                sh_er_d = sh_er_b = sh_bs = sh_cp = np.nan
+            else:
+                rev_ttm = ttm["rev"]
+                ebit_ttm = ttm["ebit"]
+                if not np.isfinite(ebit_ttm) and np.isfinite(rev_ttm):
+                    op_m = self._stmt(op, ("operation_margin",), ("one_year", "value"))
+                    if np.isfinite(op_m):
+                        ebit_ttm = rev_ttm * op_m
+                ebitda_ttm = ttm["ebitda"]
+                gp_ttm = ttm["gp"]
+                if not np.isfinite(gp_ttm) and np.isfinite(rev_ttm):
                     gm_r = self._stmt(op, ("gross_margin",), ("one_year", "value"))
                     if np.isfinite(gm_r):
                         gp_ttm = rev_ttm * gm_r
+                ni_ttm = ttm["ni"]
+                int_exp = abs(ttm["int_exp"]) if np.isfinite(ttm["int_exp"]) else np.nan
+                ocf_ttm = ttm["ocf"]
+                fcf_ttm = ttm["fcf"]
 
-            ni_ttm = self._stmt(inc, ("net_income", "net_income_common_stockholders", "net_income_continuous_operations"), ttm_periods)
-            ni_q = self._stmt(inc, ("net_income",), ("three_months",))
-            int_exp_raw = self._stmt(inc, ("interest_expense", "interest_expense_non_operating"), ttm_periods)
-            int_exp = abs(int_exp_raw) if np.isfinite(int_exp_raw) else np.nan
+                ta = self._stmt(bs, ("total_assets",), bs_periods, allow_zero=False)
+                equity = self._stmt(bs, ("stockholders_equity", "common_stock_equity", "total_equity_gross_minority_interest"), bs_periods, allow_zero=False)
+                total_debt = self._stmt(bs, ("total_debt",), bs_periods)
+                if not np.isfinite(total_debt):
+                    ltd = self._stmt(bs, ("long_term_debt",), bs_periods)
+                    std = self._stmt(bs, ("current_debt_and_capital_lease_obligation", "current_debt"), bs_periods)
+                    if np.isfinite(ltd) or np.isfinite(std):
+                        total_debt = (ltd if np.isfinite(ltd) else 0.0) + (std if np.isfinite(std) else 0.0)
+                cash_sti = self._stmt(
+                    bs,
+                    ("cash_cash_equivalents_and_short_term_investments", "cash_and_cash_equivalents"),
+                    bs_periods,
+                )
 
-            ocf_ttm = self._stmt(cf, ("operating_cash_flow", "cash_flow_from_continuing_operating_activities"), ttm_periods)
-            fcf_ttm = self._stmt(cf, ("free_cash_flow",), ttm_periods)
-            if not np.isfinite(fcf_ttm) and np.isfinite(ocf_ttm):
-                capex = self._stmt(cf, ("capital_expenditure",), ttm_periods)
-                if np.isfinite(capex):
-                    fcf_ttm = ocf_ttm - abs(capex)
+                # Extract share counts strictly per source tag (never mix definitions YoY)
+                sh_er_d = self._stmt(er, ("diluted_average_shares",), ("three_months", "twelve_months"), allow_zero=False, allow_bare=False)
+                sh_er_b = self._stmt(er, ("basic_average_shares",), ("three_months", "twelve_months"), allow_zero=False, allow_bare=False)
+                sh_bs = self._stmt(bs, ("ordinary_shares_number", "share_issued"), ("three_months", "twelve_months", "value"), allow_zero=False)
+                sh_cp = self._num(getattr(cp, "shares_outstanding", None)) if cp is not None else np.nan
+                if not (np.isfinite(sh_cp) and sh_cp > 0):
+                    sh_cp = np.nan
 
-            ta = self._stmt(bs, ("total_assets",), bs_periods, allow_zero=False)
-            equity = self._stmt(bs, ("stockholders_equity", "common_stock_equity", "total_equity_gross_minority_interest"), bs_periods, allow_zero=False)
-            total_debt = self._stmt(bs, ("total_debt",), bs_periods)
-            if not np.isfinite(total_debt):
-                ltd = self._stmt(bs, ("long_term_debt",), bs_periods)
-                std = self._stmt(bs, ("current_debt_and_capital_lease_obligation", "current_debt"), bs_periods)
-                if np.isfinite(ltd) or np.isfinite(std):
-                    total_debt = (ltd if np.isfinite(ltd) else 0.0) + (std if np.isfinite(std) else 0.0)
-            cash_sti = self._stmt(
-                bs,
-                ("cash_cash_equivalents_and_short_term_investments", "cash_and_cash_equivalents"),
-                bs_periods,
+            dilution_yoy = self._update_and_get_dilution_by_source(
+                sym, d_ord,
+                [
+                    ("er_d", self._split_adjusted_shares(sym, "er_d", sh_er_d, split_f)),
+                    ("er_b", self._split_adjusted_shares(sym, "er_b", sh_er_b, split_f)),
+                    ("bs", self._split_adjusted_shares(sym, "bs", sh_bs, split_f)),
+                    ("cp", self._split_adjusted_shares(sym, "cp", sh_cp, split_f)),
+                ],
             )
-
-            shares_dil = self._stmt(er, ("diluted_average_shares",), ("three_months", "value", "twelve_months"), allow_zero=False)
-            shares_basic = self._stmt(er, ("basic_average_shares",), ("three_months", "value", "twelve_months"), allow_zero=False)
-            if not (np.isfinite(shares_dil) and shares_dil > 0):
-                shares_dil = self._stmt(bs, ("ordinary_shares_number", "share_issued"), bs_periods, allow_zero=False)
-            if not (np.isfinite(shares_dil) and shares_dil > 0) and cp is not None:
-                shares_dil = self._num(getattr(cp, "shares_outstanding", None))
-                if not (np.isfinite(shares_dil) and shares_dil > 0):
-                    shares_dil = np.nan
-            if not (np.isfinite(shares_basic) and shares_basic > 0):
-                shares_basic = shares_dil
-
-        # Record PIT share count history & compute YoY fundamental dilution
-        split_f = self._num(getattr(f, "split_factor", None))
-        dilution_yoy = self._update_and_get_dilution(
-            sym, d_ord,
-            self._split_adjusted_shares(sym, "d", shares_dil, split_f),
-            self._split_adjusted_shares(sym, "b", shares_basic, split_f),
-        )
+            rev_g_yoy = self._compute_ttm_rev_growth(sym, period_end_ord, rev_ttm)
+            if not np.isfinite(rev_g_yoy):
+                rev_g_yoy = self._stmt(op, ("revenue_growth",), ("one_year", "value"))
 
         # Record deduplicated PIT quarterly fundamental history & compute history features
-        rev_g_yoy = self._stmt(op, ("revenue_growth",), ("one_year", "value"))
         ebit_margin = (ebit_ttm / rev_ttm) if (np.isfinite(ebit_ttm) and np.isfinite(rev_ttm) and rev_ttm > 0) else np.nan
         roa_ttm = (ni_ttm / ta) if (np.isfinite(ni_ttm) and np.isfinite(ta) and ta > 0) else np.nan
         roa_q = (ni_q / ta) if (np.isfinite(ni_q) and np.isfinite(ta) and ta > 0) else np.nan
@@ -980,13 +1314,27 @@ class ProjectTridentV3(QCAlgorithm):
         pb_r = self._pos(getattr(val, "pb_ratio", None)) if val is not None else np.nan
         pcf_r = self._pos(getattr(val, "pcf_ratio", None)) if val is not None else np.nan
         val_ey = self._num(getattr(val, "earning_yield", None)) if val is not None else np.nan
+        val_fcf_y = self._num(getattr(val, "fcf_yield", None)) if val is not None else np.nan
+        val_cf_y = self._num(getattr(val, "cf_yield", None)) if val is not None else np.nan
 
         ep = (ni_ttm / mcap) if np.isfinite(ni_ttm) else (val_ey if np.isfinite(val_ey) else (1.0 / pe_r if np.isfinite(pe_r) else np.nan))
         ey = ep if is_fin else ((ebit_ttm / ev) if (np.isfinite(ebit_ttm) and np.isfinite(ev)) else np.nan)
 
         bp = (equity / mcap) if (np.isfinite(equity) and equity > 0) else (1.0 / pb_r if np.isfinite(pb_r) else np.nan)
-        fcf_y = ((fcf_ttm / mcap) if is_fin else (fcf_ttm / ev)) if (np.isfinite(fcf_ttm) and (is_fin or np.isfinite(ev))) else np.nan
-        ocf_y = (ocf_ttm / mcap) if np.isfinite(ocf_ttm) else (1.0 / pcf_r if np.isfinite(pcf_r) else np.nan)
+        if np.isfinite(fcf_ttm) and (is_fin or np.isfinite(ev)):
+            fcf_y = (fcf_ttm / mcap) if is_fin else (fcf_ttm / ev)
+        elif np.isfinite(val_fcf_y) and (is_fin or np.isfinite(ev)):
+            fcf_y = val_fcf_y if is_fin else (val_fcf_y * mcap / ev)
+        else:
+            fcf_y = np.nan
+        if np.isfinite(ocf_ttm):
+            ocf_y = ocf_ttm / mcap
+        elif np.isfinite(val_cf_y):
+            ocf_y = val_cf_y
+        elif np.isfinite(pcf_r):
+            ocf_y = 1.0 / pcf_r
+        else:
+            ocf_y = np.nan
 
         # Quality ratios (V3 clean_quality: GPA, ROE, ROA, CFOA, -dilution + Morningstar ratio fallbacks)
         ta_pos = ta if (np.isfinite(ta) and ta > 0) else np.nan
@@ -1024,6 +1372,7 @@ class ProjectTridentV3(QCAlgorithm):
             "mcap": mcap,
             "cap_tier": cap_tier,
             "dv_fallback": float(f.dollar_volume or 0.0),
+            "ttm_src": ttm_src,
             "ey": ey,
             "ep": ep,
             "bp": bp,
@@ -1056,6 +1405,25 @@ class ProjectTridentV3(QCAlgorithm):
             "roa_vol_8q": q_feats["roa_vol_8q"],
         }
 
+    def _compute_ttm_rev_growth(self, sym, period_end_ord, rev_ttm: float) -> float:
+        if not (np.isfinite(rev_ttm) and period_end_ord is not None):
+            return np.nan
+        qh = self.q_hist.get(sym)
+        if not qh:
+            return np.nan
+        prev_rev, best_dist = np.nan, 9999
+        for q in qh:
+            qpe, qrev = q.get("pe"), q.get("rev", np.nan)
+            if qpe is None or not (np.isfinite(qrev) and qrev > 0):
+                continue
+            age = period_end_ord - qpe
+            if 320 <= age <= 410 and abs(age - 365) < best_dist:
+                best_dist = abs(age - 365)
+                prev_rev = qrev
+        if np.isfinite(prev_rev) and prev_rev > 0:
+            return float(rev_ttm / prev_rev - 1.0)
+        return np.nan
+
     def _split_adjusted_shares(self, sym, key: str, shares: float, split_factor: float) -> float:
         """Reported share counts jump on splits (NVDA 10:1 reads as +900% dilution). Restate each newly reported
         count on today's split basis once, when first seen; the same count after a later split keeps its basis."""
@@ -1069,34 +1437,28 @@ class ProjectTridentV3(QCAlgorithm):
         last[key] = (shares, shares / sf)
         return shares / sf
 
-    def _update_and_get_dilution(self, sym, d_ord: int, sh_dil: float, sh_bas: float) -> float:
-        hist = self.share_hist.get(sym)
-        if hist is None:
-            hist = deque(maxlen=24)
-            self.share_hist[sym] = hist
-
-        prev_d, prev_b = np.nan, np.nan
-        best_dist = 9999
-        for o, sd, sb in hist:
-            age = d_ord - o
-            if 300 <= age <= 430:
-                dist = abs(age - 365)
-                if dist < best_dist:
-                    best_dist = dist
-                    prev_d, prev_b = sd, sb
-
-        if (np.isfinite(sh_dil) and sh_dil > 0) or (np.isfinite(sh_bas) and sh_bas > 0):
-            if not hist or (d_ord - hist[-1][0]) >= 20:
-                hist.append((d_ord, sh_dil, sh_bas))
-
-        dil = np.nan
-        if np.isfinite(sh_dil) and sh_dil > 0 and np.isfinite(prev_d) and prev_d > 0:
-            dil = sh_dil / prev_d - 1.0
-        elif np.isfinite(sh_bas) and sh_bas > 0 and np.isfinite(prev_b) and prev_b > 0:
-            dil = sh_bas / prev_b - 1.0
-        if np.isfinite(dil):
-            return float(np.clip(dil, -0.5, 2.0))
-        return np.nan
+    def _update_and_get_dilution_by_source(self, sym, d_ord: int, sources: list) -> float:
+        """Track share counts strictly per source tag and compute YoY dilution within a single consistent tag."""
+        sym_hist = self.share_hist.setdefault(sym, {})
+        best_dil = np.nan
+        for tag, val in sources:
+            hist = sym_hist.get(tag)
+            if hist is None:
+                hist = deque(maxlen=24)
+                sym_hist[tag] = hist
+            prev_val, best_dist = np.nan, 9999
+            for o, pv in hist:
+                age = d_ord - o
+                if 300 <= age <= 430:
+                    dist = abs(age - 365)
+                    if dist < best_dist:
+                        best_dist, prev_val = dist, pv
+            if np.isfinite(val) and val > 0:
+                if not hist or (d_ord - hist[-1][0]) >= 20:
+                    hist.append((d_ord, float(val)))
+                if not np.isfinite(best_dil) and np.isfinite(prev_val) and prev_val > 0:
+                    best_dil = float(np.clip(val / prev_val - 1.0, -0.5, 2.0))
+        return best_dil
 
     def _update_quarter_history(
         self, sym, d_ord: int, period_end_ord, ebit_ttm: float, rev_ttm: float,
@@ -1820,6 +2182,8 @@ class ProjectTridentV3(QCAlgorithm):
             self._diag_stats.append((reb["n_eligible"], self.held_scale, h_iwm, bil_tgt, self.sigma_alpha_iwm, self.beta_iwm))
             for k, v in reb.get("funnel_dict", {}).items():
                 self._funnel_sum[k] = self._funnel_sum.get(k, 0) + v
+            for k, v in reb.get("ttm_src", {}).items():
+                self._ttm_src_sum[k] = self._ttm_src_sum.get(k, 0) + v
             for i, c in enumerate(reb.get("cap_counts", (0, 0, 0))):
                 self._cap_mix_sum[i] += c
             self._publish_diag_stats()
@@ -1842,9 +2206,11 @@ class ProjectTridentV3(QCAlgorithm):
                 except Exception as e:
                     self.debug(f"book stat error: {e}")
             if self.rebalance_count <= 2 or self.time.month == 1:
+                ts = reb.get("ttm_src", {})
+                ts_str = f"{ts.get('q4',0)}/{ts.get('ytd',0)}/{ts.get('ann',0)}/{ts.get('miss',0)}"
                 self.debug(
                     f"Rebalance #{self.rebalance_count} {self.time.date()} | elig={reb['n_eligible']} "
-                    f"{reb['p1_diag']} L/M/S={reb['cap_mix']} g={self.held_scale:.2f} "
+                    f"{reb['p1_diag']} ttm={ts_str} L/M/S={reb['cap_mix']} g={self.held_scale:.2f} "
                     f"hSPY={h_spy:.2f} hIWM={h_iwm:.2f} BIL={bil_tgt:.2f} beta={self.beta_iwm:.2f} sigA={self.sigma_alpha_iwm:.3f}"
                 )
                 self.debug(f"Universe funnel {self.time.date()} | {reb['funnel']}")
@@ -2088,6 +2454,12 @@ class ProjectTridentV3(QCAlgorithm):
             )
             cm = self._cap_mix_sum
             self.set_runtime_statistic("Avg L/M/S held", f"{cm[0]/n:.0f}/{cm[1]/n:.0f}/{cm[2]/n:.0f}")
+            ts = self._ttm_src_sum
+            if sum(ts.values()) > 0:
+                self.set_runtime_statistic(
+                    "TTM src q4/ytd/ann/na",
+                    f"{ts['q4']/n:.0f}/{ts['ytd']/n:.0f}/{ts['ann']/n:.0f}/{ts['miss']/n:.0f}",
+                )
             self.set_runtime_statistic("Avg gross g", f"{arr[:,1].mean():.2f}")
             self.set_runtime_statistic("Avg BIL", f"{arr[:,3].mean():.2f}")
             if self._year_rets:
@@ -2107,11 +2479,15 @@ class ProjectTridentV3(QCAlgorithm):
             self.debug("Year returns | " + " ".join(f"{y}:{r*100:+.1f}%" for y, r in self._year_rets))
         if self._diag_stats:
             arr = np.array(self._diag_stats, dtype=float)
+            n_r = max(len(self._diag_stats), 1)
+            ts = self._ttm_src_sum
+            ts_str = f"{ts['q4']/n_r:.0f}/{ts['ytd']/n_r:.0f}/{ts['ann']/n_r:.0f}/{ts['miss']/n_r:.0f}"
             self.debug(
                 f"V3 Summary ({self.book_mode} | {self.margin_mode} | sweep={self.cash_sweep_ticker}): "
                 f"rebs={self.rebalance_count} scale_days={self.scale_trade_count} hedge_days={self.hedge_trade_count} | "
                 f"avg_elig={arr[:,0].mean():.0f} avg_g={arr[:,1].mean():.2f} avg_hIWM={arr[:,2].mean():.2f} "
-                f"avg_BIL={arr[:,3].mean():.2f} avg_sigA={arr[:,4].mean():.3f} avg_beta={arr[:,5].mean():.2f}"
+                f"avg_BIL={arr[:,3].mean():.2f} avg_sigA={arr[:,4].mean():.3f} avg_beta={arr[:,5].mean():.2f} "
+                f"avg_ttm(q4/ytd/ann/na)={ts_str}"
             )
 
     def _plot_diagnostics(self, h_spy: float, h_iwm: float) -> None:
@@ -2171,7 +2547,7 @@ class ProjectTridentV3(QCAlgorithm):
         return f if (np.isfinite(f) and f > 0.0) else np.nan
 
     @classmethod
-    def _stmt(cls, obj, attrs: tuple, periods: tuple, allow_zero: bool = True) -> float:
+    def _stmt(cls, obj, attrs: tuple, periods: tuple, allow_zero: bool = True, allow_bare: bool = True) -> float:
         if obj is None:
             return np.nan
         for attr in attrs:
@@ -2182,10 +2558,28 @@ class ProjectTridentV3(QCAlgorithm):
                 v = cls._num(getattr(field, per, None))
                 if np.isfinite(v) and (allow_zero or v != 0.0):
                     return v
-            v = cls._num(field)
-            if np.isfinite(v) and (allow_zero or v != 0.0):
-                return v
+            if allow_bare:
+                v = cls._num(field)
+                if np.isfinite(v) and (allow_zero or v != 0.0):
+                    return v
         return np.nan
+
+    @classmethod
+    def _stmt_period(cls, obj, attrs: tuple, per: str, allow_zero: bool = True) -> float:
+        """Strict single-period read: never falls back to bare MultiPeriodField.value."""
+        return cls._stmt(obj, attrs, (per,), allow_zero=allow_zero, allow_bare=False)
+
+    @staticmethod
+    def _date_ord(obj, periods: tuple, allow_bare: bool = False):
+        if obj is None:
+            return None
+        for per in periods:
+            cand = getattr(obj, per, None)
+            if cand is not None and hasattr(cand, "year") and cand.year >= 2000:
+                return (cand.date() if hasattr(cand, "date") else cand).toordinal()
+        if allow_bare and hasattr(obj, "year") and obj.year >= 2000:
+            return (obj.date() if hasattr(obj, "date") else obj).toordinal()
+        return None
 
     def _winsorize(self, s: pd.Series) -> pd.Series:
         x = pd.to_numeric(s, errors="coerce")
