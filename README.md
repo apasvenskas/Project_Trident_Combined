@@ -2,6 +2,22 @@
 
 Self-contained QuantConnect LEAN implementation of **Project Trident V3 (Amendment A3)**, defaulting to the beta-neutral flagship **`V3_2_Primary_IWM_Neutral`** with all 8 V3 mandate books switchable via QuantConnect Project Parameters.
 
+## December 22 2026: Morningstar TTM, execution-cost & Sharpe upgrades (no FMP required)
+
+Targeted fixes to run natively on QuantConnect Morningstar (`fundamentals=morningstar`) without FMP and push risk-adjusted performance toward **Sharpe >= 1.0**:
+
+1. **Monthly+crash-brake scaling (`scale_mode=monthly_brake`, default).** Replaces noisy daily `0.04` scale / hedge deadband trading (~418 scale days, ~27k orders) with a monthly rebalance-open scale reset, a `0.18` intra-month emergency brake, and a `0.08` intra-month hedge deadband. Set `scale_mode=daily` to restore the original `0.04` daily deadband.
+2. **Higher target volatility (`sigma_target=0.10` default for `V3_2`).** Raises `V3_2_Primary_IWM_Neutral` from `0.08` to `0.10` (still capped at `l_max=1.00`) so alpha excess return scales cleanly over QuantConnect's Fed Funds risk-free rate. Override anytime via the `sigma_target` project parameter (range `(0.02, 0.30]`).
+3. **Eliminated double-counted IBKR fees.** Under `cost_model=research`, LEAN now sets `ConstantFeeModel(0)` alongside `ResearchCostSlippage` so IBKR's `$1.00`/order minimum is no longer charged on top of the all-in local `20/35/60 bps` research slippage. (`cost_model=none` retains IBKR's default fee model.)
+4. **Tighter `BIL` short-collateral sweep.** In `portfolio_margin` mode (`4x` leverage), `CASH_RESERVE_FRAC_PM` drops from `5%` to `1.5%`, `SWEEP_DEADBAND` tightens to `0.02`, and `BIL` can sweep short-sale collateral up to `1.15x` (within the `3.20x` total gross cap). `reg_t` stays capped at `0.95x` with a `5%` cash reserve.
+5. **Morningstar YTD cash-flow & 10-K fixes:**
+   - Added `pe6` / `pe9` period-end date inference and fixed `pe12` inference on Q4 10-K filings (where `pe_val == pe3` previously blocked storing `pe12`).
+   - Added `prefer_12m` balance-sheet / share-count period ordering when a 10-K is newer than the latest `.three_months` filing.
+   - Preferred Morningstar's native TTM `valuation_ratios` / `operation_ratios` (`earning_yield`, `fcf_yield`, `cf_yield`, `roe`, `roa`) over stale annual `"ann"` fallbacks while keeping fresh reconstructed `"q4"` / `"ytd"` TTM primary.
+   - Relaxed the warm-up coarse prefilter (`$1` price, `$100k` DV during warm-up only) so small caps accumulate 4+ quarters of history before becoming eligible.
+   - Added new **`CF TTM q4/ytd/ann/na`** runtime statistic and log field alongside `TTM src q4/ytd/ann/na` to verify cash-flow TTM coverage directly in QuantConnect Cloud.
+6. **Fixed `is_fmp` staleness check.** `file_date` (`420d`) and `period_ending_date` (`220d`) are now evaluated separately instead of short-circuiting after `file_date`.
+
 ## December 21 2026: native Morningstar rolling 4-quarter TTM fix
 
 Local A/B testing against the research FMP dataset revealed that most of the gap between QuantConnect Morningstar (~4.9% CAGR) and the local replay (~7.8% CAGR) came from a single period-alignment bug rather than missing FMP data:
