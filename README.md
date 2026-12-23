@@ -1,6 +1,42 @@
 # Project Trident V3 (QuantConnect LEAN)
 
-Self-contained QuantConnect LEAN implementation of **Project Trident V3 (Amendment A3)**, defaulting to the beta-neutral flagship **`V3_2_Primary_IWM_Neutral`** with all 8 V3 mandate books switchable via QuantConnect Project Parameters.
+Self-contained QuantConnect LEAN implementation of **Project Trident V3 (Amendment A3)**, defaulting to the flagship **`V3_2_Primary_IWM_Neutral`** alpha engine with an optional **Portable Alpha `SPY` Trend/Vol-Target Overlay** (all 8 V3 mandate books switchable via QuantConnect Project Parameters).
+
+## December 22 2026 (Pass 3): Option A — Portable Alpha (`V3_2` + Causal `SPY` Trend/Vol-Target Overlay)
+
+Following the Pass 2 cloud backtest (**6.76% CAGR / -20.6% MaxDD / 0.261 QC Sharpe / 0.42 true 252d ExSharpe**), runtime diagnostics showed `482` intra-month short stop-outs (~4/mo) from shorting `-value_z` mid/large-cap growth stocks during the 2017–2020 bull market (`17:-7.8, 18:-3.5, 19:-9.0, 20:+0.1`, compressing `avg_g` from `~0.88` to `0.72`). Morningstar TTM remained **98.5% rolling 4Q** (`2128/14/15/8` on both income and cash flows).
+
+1. **Reverted Pass 2 regressions to restore Run 2's alpha engine.** Default `V3_2` sets `short_sleeve_frac=0.00`, `mom6_weight=0.00`, and `fund_mom_weight=0.00` (all still toggleable via Project Parameters), while keeping `tight_caps=on` (`4%/2.5%/20%`), `rev5_cap=0.15`, `monthly_brake`, `sigma_target=0.10`, conditional `CBOE` feeds, and `252d Sharpe` diagnostics.
+2. **Strictly causal Portable Alpha `SPY` overlay (funded by idle `BIL` cash):**
+   - `spy_overlay_vol` (default `V3_2 = 0.12`, range `[0.0, 0.30]`; `0.0` disables): targets 21-day causal `SPY` volatility using prior-session closes (`<= t-1`).
+   - `spy_overlay_max` (default `V3_2 = 1.00`, range `[0.0, 1.0]`): caps the `SPY` overlay weight.
+   - `spy_overlay_bear_mult` (default `V3_2 = 0.50`, range `[0.0, 1.0]`): cuts the overlay by half when `SPY_prev < MA200_prev`.
+   - `spy_overlay_deadband` (default `0.08`, range `[0.01, 0.50]`): intra-month rebalance deadband.
+   - Alpha-sleeve risk tracking (`shadow_w`, `beta_iwm`, `sigma_alpha_iwm`) remains fully decoupled from the `SPY` overlay.
+3. **Cash- & margin-safe signed `SPY` execution.** `_compute_net_spy_target` nets the overlay against any `SPY` hedge (for cap-matched mandates) and caps net long `SPY` to available positive cash (`1 - cash_reserve_frac - long_w + short_w`) and gross margin headroom, preserving zero IBKR margin debit interest. `_apply_signed_leg` runs risk-reducing trims/exits in Phase A (with `BIL` reduction first) and increases in Phase B before sweeping residual cash to `BIL` in Phase C.
+4. **Updated diagnostics:** Runtime stat **`Avg SPY/hIWM`** now tracks `spy`, `iwm`, `sh`, and `stops`; `V3 Summary` logs `spyOv`, `spy_days`, and `avg_netSPY`; exposure chart plots `NetSPY`.
+5. **Local strictly causal benchmark (`V3_2` with `-1.0%/yr` Morningstar haircut + `VolTarget(12%) + MA200` `SPY` overlay):** `~16.7%` CAGR, `~14–15%` MaxDD, `~0.98–1.05+` true 252d Excess Sharpe (`~0.72–0.85` on QC's `252/365`-diluted card). *Note: Portfolio Beta moves from `~0.03` to `~0.50–0.60`.*
+
+## December 22 2026 (Pass 2): Liquid single-stock short sleeve, multi-horizon & fundamental momentum
+
+Building on the verified Pass 1 Morningstar diagnostics (**98.5% rolling 4Q TTM** on both income and cash flows, **7.57% CAGR / -15.2% MaxDD / true 252d vol 9.3% / 0.53 true ExSharpe / 0.35 QC Sharpe**):
+
+1. **Reverted Pass 1 drag settings (kept what helped).** Default `V3_2` reverts `defensive_blend=0.00` and `rebalance_tranches=1` (both still overridable via Project Parameters) while keeping `tight_caps=on` (`4%/2.5%/20%`), `rev5_cap=0.15`, `monthly_brake`, `sigma_target=0.10`, conditional `CBOE` feeds, and `252d Sharpe` diagnostics.
+2. **Multi-horizon momentum (`mom6_weight=0.35` default for `V3_2`).** Blends `mom_6_1` (trailing 6-1 month) with `mom_12_1` for faster adaptation across regime shifts (2018, 2020, 2026).
+3. **Fundamental momentum (`fund_mom_weight=0.15` default for `V3_2`).** Rewards improving `margin_mom` and `rev_growth_chg` inside `vq_score` to avoid melting value traps during value winters (2017–2020).
+4. **Liquid single-stock short sleeve (`short_sleeve_frac=0.50`, `short_stop_loss=0.25` default for `V3_2`).** Replaces half of the passive `IWM` hedge with an inverse-vol-weighted short basket of the **bottom 40 liquid mid/large-cap** names (`MCap >= $2B`, `ADV20 >= $15M`, `price >= $5`, `vol_126 <= 0.85` anti-squeeze filter, `+0.20 * dilution_pos + 0.15 * neg_equity`, `<= 3%` per short / `<= 25%` per sector inside the sleeve, `120`-rank buffer, mirror `-15%` 5-day crash deferral). Includes an intra-month **`+25%` single-short stop-loss**, unified causal L/S shadow tracking (`r_LS = r_L - s_frac * r_S`), and automatic residual `IWM` beta hedging (`beta_clip_lo = 0.0`). Set `short_sleeve_frac=0.0` to restore pure `IWM`-only hedging.
+5. **New runtime diagnostic:** `Avg shortS/hIWM` reports average single-stock short weight, residual `IWM` hedge weight, and intra-month stop-loss count.
+
+## December 22 2026 (Pass 1): Diagnostics, defensive pure-price blend, tighter caps & staggered tranches
+
+Following the **8.78% CAGR / Beta 0.026 / 0.434 QC Sharpe / -18.5% MaxDD** cloud run (no FMP), Pass 1 adds:
+
+1. **Removed unused `CBOE` feeds & added true 252-day Sharpe diagnostics.** `VIX`, `VIX9D`, and `VIX3M` are now subscribed **only** when `uses_dual_regime=True` (not on `V3_2`). New **`252d Sharpe`** runtime statistic and end-of-run log report true SPY-trading-day `raw`, `ex`, `cagrEx`, `rf` (from LEAN's `risk_free_interest_rate_model`), `vol`, and session count `n` to isolate any reporting/calendar gap versus LEAN's summary card.
+2. **Defensive pure-price factor blend (`defensive_blend=0.50` default for `V3_2`).** Blends `V3_2`'s raw `mom_12_1` / `-vol_126` with `V3_2b`'s sector-blended, price-pure `mom_sharpe_z` (`mom_12_1 / vol_126`) and `low_ivol_z` (`-log(ivol_126)`) to cut Morningstar pick noise and momentum crashes (`0.0` = pure `V3_2`, `1.0` = pure `V3_2b`).
+3. **Tighter concentration caps (`tight_caps=on` default for `V3_2`).** Single-name and sector caps tighten from `5% / 3% / 25%` to **`4% / 2.5% / 20%`** (`large-mid / small / sector`).
+4. **5-day entry reversal guard (`rev5_cap=0.15` default for `V3_2`).** Defers *new* entries that jumped `> 15%` over the trailing 5 sessions (backfilling from deferred names only if needed to reach `top_n`), while never force-selling existing buffered winners. Set `rev5_cap=0` to disable.
+5. **2-tranche staggered rebalancing (`rebalance_tranches=2` default for `V3_2`).** Splits into two independent `50%` half-month tranches (day `< 15` and day `>= 15`), each with its own turnover buffer (`tranche_held`), blended 50/50 at execution to cut single-day timing luck. Warm-up still collects statements once per month. Set `rebalance_tranches=1` for single monthly rebalancing.
+6. **Reduced dust trades in `monthly_brake` mode.** `EQUITY_TRADE_MIN_DW_MONTHLY = 0.0010` skips tiny carried-tranche dust trades (`daily` mode keeps `0.0002`).
 
 ## December 22 2026: Morningstar TTM, execution-cost & Sharpe upgrades (no FMP required)
 

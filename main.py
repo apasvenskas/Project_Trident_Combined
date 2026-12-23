@@ -115,6 +115,18 @@ class ProjectTridentV3(QCAlgorithm):
       - margin_mode    : Default "portfolio_margin" ("portfolio_margin" 4x IBKR PM | "reg_t" 2x Reg-T)
       - scale_mode     : Default "monthly_brake" (monthly reset + 0.18 crash brake, 0.08 hedge db) | "daily" (0.04 db)
       - sigma_target   : Optional float override in (0.02, 0.30] (default V3_2 = 0.10)
+      - defensive_blend: Optional float override in [0.0, 1.0] (blend of mom_sharpe_z & low_ivol_z; V3_2 = 0.00)
+      - tight_caps     : "on" (4%/2.5%/20%) | "off" (5%/3%/25%); default V3_2 = "on"
+      - rev5_cap       : Optional float 5d return cap to defer overextended new entries (<=0 disables; V3_2 = 0.15)
+      - rebalance_tranches: "1" | "2" (2 = staggered half-month 50/50 tranches; default V3_2 = 1)
+      - mom6_weight    : Optional float in [0.0, 1.0] blending mom_6_1 into mom_12_1 (default V3_2 = 0.00)
+      - fund_mom_weight: Optional float in [0.0, 0.5] rewarding margin_mom + rev_growth_chg (default V3_2 = 0.00)
+      - short_sleeve_frac: Optional float in [0.0, 1.0] shorting bottom liquid mid/large names (default V3_2 = 0.00)
+      - short_stop_loss: Optional float intra-month single-short stop-loss (<=0 disables; default V3_2 = 0.25)
+      - spy_overlay_vol: Optional float in [0.0, 0.30] targeting causal 21d SPY vol funded by idle cash (0.0 disables; default V3_2 = 0.12)
+      - spy_overlay_max: Optional float in [0.0, 1.0] max SPY overlay weight (default V3_2 = 1.00)
+      - spy_overlay_bear_mult: Optional float in [0.0, 1.0] multiplier when SPY_prev < MA200_prev (default V3_2 = 0.50)
+      - spy_overlay_deadband: Optional float in [0.01, 0.50] intra-month rebalance deadband for the SPY overlay (default 0.08)
       - cost_model     : Default "research" (local "realistic" tier costs as slippage, zero fee model) | "none" (IBKR fees only)
       - gemini_api_key : Default "" (empty = offline neutral pass-through)
     """
@@ -144,14 +156,32 @@ class ProjectTridentV3(QCAlgorithm):
     CAP_LM = 0.05
     CAP_SMALL = 0.03
     CAP_SECTOR = 0.25
+    CAP_LM_TIGHT = 0.04
+    CAP_SMALL_TIGHT = 0.025
+    CAP_SECTOR_TIGHT = 0.20
     ADV_PARTICIPATION_CAP = 0.05
     EQUITY_TRADE_MIN_DW = 0.0002       # $200 on $1M so 0.04 scale trades (~0.0008/stock across 50 names) execute
+    EQUITY_TRADE_MIN_DW_MONTHLY = 0.0010  # skip dust trades on carried tranche in monthly_brake mode
+    REV5_ENTRY_CAP_DEFAULT = 0.15
     HEDGE_DEADBAND = 0.04
     HEDGE_DEADBAND_MONTHLY = 0.08
+    SPY_OVERLAY_VOL_WIN = 21
+    SPY_OVERLAY_DEADBAND = 0.08
     SWEEP_DEADBAND = 0.03
     CASH_RESERVE_FRAC = 0.05           # keeps >=5% positive cashbook balance (zero margin debit interest)
     CASH_RESERVE_FRAC_PM = 0.015       # tighter cash reserve under 4x portfolio margin to reduce cash drag
     MAX_BIL_WEIGHT_PM = 1.15           # allow BIL to sweep short-sale collateral up to 1.15x in portfolio margin
+
+    # --- Liquid Single-Stock Short Sleeve (Anti-Squeeze Guardrails) ---
+    SHORT_MCAP_MIN = 2e9               # mid/large-cap only
+    SHORT_ADV_MIN = 15_000_000.0
+    SHORT_PRICE_FLOOR = 5.0
+    SHORT_MAX_VOL = 0.85               # exclude meme / squeeze volatility outliers
+    SHORT_TOP_N = 40
+    SHORT_BUF_RANK = 120
+    SHORT_CAP_NAME = 0.03              # 1.5% of equity at short_sleeve_frac=0.50
+    SHORT_CAP_SECTOR = 0.25            # 12.5% of equity at short_sleeve_frac=0.50
+    SHORT_STOP_LOSS_DEFAULT = 0.25     # intra-month +25% rally stop-loss per short
 
     # --- Phase 1 v3 Parameters (features/phase1_fundamentals.py) ---
     WINSOR_Q = 0.01
@@ -230,12 +260,16 @@ class ProjectTridentV3(QCAlgorithm):
             "defensive_factors": False, "cap_filter": "all",
             "risk_mode": "beta_neutral_iwm", "hedge_mode": "iwm_beta",
             "sigma_target": 0.10, "l_min": 0.25, "l_max": 1.00,
+            "defensive_blend": 0.00, "tight_caps": True, "rev5_cap": 0.15, "rebalance_tranches": 1,
+            "mom6_weight": 0.00, "fund_mom_weight": 0.00, "short_sleeve_frac": 0.00, "short_stop_loss": 0.25,
+            "spy_overlay_vol": 0.12, "spy_overlay_max": 1.00, "spy_overlay_bear_mult": 0.50,
         },
         "V3_2b_Def60_IWM_Neutral": {
             "top_n": 60, "buffer_rank": 180, "shortlist": 180, "weighting": "inv_vol",
             "defensive_factors": True, "cap_filter": "all",
             "risk_mode": "beta_neutral_iwm", "hedge_mode": "iwm_beta",
             "sigma_target": 0.08, "l_min": 0.25, "l_max": 1.00,
+            "defensive_blend": 1.00, "tight_caps": False, "rev5_cap": 0.0, "rebalance_tranches": 1,
         },
         "V3_3_CapMatched_Neutral": {
             "top_n": 50, "buffer_rank": 150, "shortlist": 150, "weighting": "sqrt_inv_vol",
@@ -321,6 +355,7 @@ class ProjectTridentV3(QCAlgorithm):
         self.scale_mode = "daily" if raw_scale_mode == "daily" else "monthly_brake"
         self.scale_deadband = self.SCALE_DEADBAND if self.scale_mode == "daily" else self.SCALE_BRAKE_DEADBAND
         self.hedge_deadband = self.HEDGE_DEADBAND if self.scale_mode == "daily" else self.HEDGE_DEADBAND_MONTHLY
+        self.equity_trade_min_dw = self.EQUITY_TRADE_MIN_DW if self.scale_mode == "daily" else self.EQUITY_TRADE_MIN_DW_MONTHLY
 
         st_param = (self.get_parameter("sigma_target") or "").strip()
         if st_param:
@@ -332,6 +367,150 @@ class ProjectTridentV3(QCAlgorithm):
                     self.debug(f"Ignoring out-of-range sigma_target='{st_param}' (expected (0.02, 0.30])")
             except ValueError:
                 self.debug(f"Ignoring invalid sigma_target='{st_param}'")
+
+        def_default = float(self.cfg.get("defensive_blend", 1.0 if self.cfg["defensive_factors"] else 0.0))
+        def_param = (self.get_parameter("defensive_blend") or "").strip()
+        self.defensive_blend = def_default
+        if def_param:
+            try:
+                dv = float(def_param)
+                if 0.0 <= dv <= 1.0:
+                    self.defensive_blend = dv
+                else:
+                    self.debug(f"Ignoring out-of-range defensive_blend='{def_param}' (expected [0.0, 1.0])")
+            except ValueError:
+                self.debug(f"Ignoring invalid defensive_blend='{def_param}'")
+
+        tc_default = bool(self.cfg.get("tight_caps", False))
+        tc_param = (self.get_parameter("tight_caps") or "").strip().lower()
+        if tc_param in ("on", "true", "1", "yes"):
+            self.tight_caps = True
+        elif tc_param in ("off", "false", "0", "no"):
+            self.tight_caps = False
+        else:
+            self.tight_caps = tc_default
+        self.cap_lm = self.CAP_LM_TIGHT if self.tight_caps else self.CAP_LM
+        self.cap_small = self.CAP_SMALL_TIGHT if self.tight_caps else self.CAP_SMALL
+        self.cap_sector = self.CAP_SECTOR_TIGHT if self.tight_caps else self.CAP_SECTOR
+
+        rev5_default = float(self.cfg.get("rev5_cap", 0.0))
+        rev5_param = (self.get_parameter("rev5_cap") or "").strip()
+        self.rev5_cap = rev5_default
+        if rev5_param:
+            try:
+                rv = float(rev5_param)
+                self.rev5_cap = rv if rv > 0.0 else 0.0
+            except ValueError:
+                self.debug(f"Ignoring invalid rev5_cap='{rev5_param}'")
+
+        tr_default = int(self.cfg.get("rebalance_tranches", 1))
+        tr_param = (self.get_parameter("rebalance_tranches") or "").strip()
+        if tr_param in ("1", "2"):
+            self.rebalance_tranches = int(tr_param)
+        else:
+            self.rebalance_tranches = 2 if tr_default == 2 else 1
+
+        m6_default = float(self.cfg.get("mom6_weight", 0.0))
+        m6_param = (self.get_parameter("mom6_weight") or "").strip()
+        self.mom6_weight = m6_default
+        if m6_param:
+            try:
+                mv = float(m6_param)
+                if 0.0 <= mv <= 1.0:
+                    self.mom6_weight = mv
+                else:
+                    self.debug(f"Ignoring out-of-range mom6_weight='{m6_param}' (expected [0.0, 1.0])")
+            except ValueError:
+                self.debug(f"Ignoring invalid mom6_weight='{m6_param}'")
+
+        fm_default = float(self.cfg.get("fund_mom_weight", 0.0))
+        fm_param = (self.get_parameter("fund_mom_weight") or "").strip()
+        self.fund_mom_weight = fm_default
+        if fm_param:
+            try:
+                fv = float(fm_param)
+                if 0.0 <= fv <= 0.5:
+                    self.fund_mom_weight = fv
+                else:
+                    self.debug(f"Ignoring out-of-range fund_mom_weight='{fm_param}' (expected [0.0, 0.5])")
+            except ValueError:
+                self.debug(f"Ignoring invalid fund_mom_weight='{fm_param}'")
+
+        sh_default = float(self.cfg.get("short_sleeve_frac", 0.0))
+        sh_param = (self.get_parameter("short_sleeve_frac") or "").strip()
+        self.short_sleeve_frac = sh_default
+        if sh_param:
+            try:
+                sv = float(sh_param)
+                if 0.0 <= sv <= 1.0:
+                    self.short_sleeve_frac = sv
+                else:
+                    self.debug(f"Ignoring out-of-range short_sleeve_frac='{sh_param}' (expected [0.0, 1.0])")
+            except ValueError:
+                self.debug(f"Ignoring invalid short_sleeve_frac='{sh_param}'")
+
+        ss_default = float(self.cfg.get("short_stop_loss", self.SHORT_STOP_LOSS_DEFAULT))
+        ss_param = (self.get_parameter("short_stop_loss") or "").strip()
+        self.short_stop_loss = ss_default
+        if ss_param:
+            try:
+                ssv = float(ss_param)
+                self.short_stop_loss = ssv if ssv > 0.0 else 0.0
+            except ValueError:
+                self.debug(f"Ignoring invalid short_stop_loss='{ss_param}'")
+
+        self.beta_clip_lo = 0.0 if self.short_sleeve_frac > 0.0 else self.BETA_CLIP_LO
+
+        sov_default = float(self.cfg.get("spy_overlay_vol", 0.0))
+        sov_param = (self.get_parameter("spy_overlay_vol") or "").strip()
+        self.spy_overlay_vol = sov_default
+        if sov_param:
+            try:
+                sov_val = float(sov_param)
+                if 0.0 <= sov_val <= 0.30:
+                    self.spy_overlay_vol = sov_val
+                else:
+                    self.debug(f"Ignoring out-of-range spy_overlay_vol='{sov_param}' (expected [0.0, 0.30])")
+            except ValueError:
+                self.debug(f"Ignoring invalid spy_overlay_vol='{sov_param}'")
+
+        som_default = float(self.cfg.get("spy_overlay_max", 1.0 if self.spy_overlay_vol > 0.0 else 0.0))
+        som_param = (self.get_parameter("spy_overlay_max") or "").strip()
+        self.spy_overlay_max = som_default
+        if som_param:
+            try:
+                som_val = float(som_param)
+                if 0.0 <= som_val <= 1.0:
+                    self.spy_overlay_max = som_val
+                else:
+                    self.debug(f"Ignoring out-of-range spy_overlay_max='{som_param}' (expected [0.0, 1.0])")
+            except ValueError:
+                self.debug(f"Ignoring invalid spy_overlay_max='{som_param}'")
+
+        sbm_default = float(self.cfg.get("spy_overlay_bear_mult", 0.50))
+        sbm_param = (self.get_parameter("spy_overlay_bear_mult") or "").strip()
+        self.spy_overlay_bear_mult = sbm_default
+        if sbm_param:
+            try:
+                sbm_val = float(sbm_param)
+                if 0.0 <= sbm_val <= 1.0:
+                    self.spy_overlay_bear_mult = sbm_val
+                else:
+                    self.debug(f"Ignoring out-of-range spy_overlay_bear_mult='{sbm_param}' (expected [0.0, 1.0])")
+            except ValueError:
+                self.debug(f"Ignoring invalid spy_overlay_bear_mult='{sbm_param}'")
+
+        sdb_param = (self.get_parameter("spy_overlay_deadband") or "").strip()
+        self.spy_overlay_deadband = self.SPY_OVERLAY_DEADBAND
+        if sdb_param:
+            try:
+                sdb_val = float(sdb_param)
+                if 0.01 <= sdb_val <= 0.50:
+                    self.spy_overlay_deadband = sdb_val
+                else:
+                    self.debug(f"Ignoring out-of-range spy_overlay_deadband='{sdb_param}' (expected [0.01, 0.50])")
+            except ValueError:
+                self.debug(f"Ignoring invalid spy_overlay_deadband='{sdb_param}'")
 
         self.uses_dual_regime = self.cfg["risk_mode"] in ("long_only", "dyn_hedged_cm")
         self.uses_garch = self.cfg["risk_mode"] in ("long_only", "dyn_hedged_cm")
@@ -358,9 +537,12 @@ class ProjectTridentV3(QCAlgorithm):
                 self.cash_sweep_ticker, Resolution.DAILY, data_normalization_mode=DataNormalizationMode.ADJUSTED
             ).symbol
 
-        self.vix = self._try_add_cboe("VIX")
-        self.vix9d = self._try_add_cboe("VIX9D")
-        self.vix3m = self._try_add_cboe("VIX3M")
+        if self.uses_dual_regime:
+            self.vix = self._try_add_cboe("VIX")
+            self.vix9d = self._try_add_cboe("VIX9D")
+            self.vix3m = self._try_add_cboe("VIX3M")
+        else:
+            self.vix = self.vix9d = self.vix3m = None
 
         self.reserved_symbols = {
             s for s in (self.spy, self.iwm, self.cash_etf, self.vix, self.vix9d, self.vix3m) if s is not None
@@ -410,11 +592,13 @@ class ProjectTridentV3(QCAlgorithm):
 
         # --- Layer 3 Portfolio-Matched Causal Risk State ---
         self.shadow_w = {}          # Symbol -> drifted unscaled long weight (sum ~1.0)
+        self.shadow_short_w = {}    # Symbol -> positive drifted short weight (sum ~short_sleeve_frac)
         self.shadow_prev_px = {}    # Symbol -> prior session adjusted close
         self.shadow_rebalanced_today = False
         self.shadow_prev_w = {}     # pre-rebalance weights: they earn the overnight leg on rebalance day
+        self.shadow_prev_short_w = {}
         self.ru_iwm_pairs = deque(maxlen=self.BETA_WIN)
-        self.beta_iwm = 1.0
+        self.beta_iwm = max(0.0, 1.0 - self.short_sleeve_frac)
         self.ewma_var_alpha_iwm = (self.EWMA_INIT_VOL ** 2) / 252.0
         self.ewma_var_alpha_cm = (self.EWMA_INIT_VOL ** 2) / 252.0
         self.ewma_var_long = (self.EWMA_INIT_VOL ** 2) / 252.0
@@ -431,16 +615,31 @@ class ProjectTridentV3(QCAlgorithm):
         # --- Active Portfolio & Rebalance State ---
         self.base_targets = {}      # Symbol -> pre-scale base weight (sum <= 1.0)
         self.base_adv20 = {}        # Symbol -> 20d median dollar volume
+        self.base_short_targets = {}  # Symbol -> positive unit short weight (sum == 1.0 before g * short_sleeve_frac)
+        self.base_short_adv20 = {}    # Symbol -> 20d median dollar volume for short sleeve
+        self.held_short_symbols = set()
+        self.short_entry_px = {}      # Symbol -> entry price for intra-month short stop-loss
+        self.stopped_shorts = set()
+        self.short_stop_count = 0
+        self._last_short_result = ({}, {})
         self.w_spy_cm = 0.0
         self.w_iwm_cm = 0.0
         self.held_scale = None
         self.last_rebalance_month = None
+        self.last_rebalance_key = None
         self.pending_rebalance = None
         self.held_target_symbols = set()
+        self.tranche_w = {}         # tranche_idx -> dict[Symbol, float] (each summing to 1.0)
+        self.tranche_held = {}      # tranche_idx -> set[Symbol] (independent per-tranche turnover buffer)
+        self.tranche_adv20 = {}     # tranche_idx -> dict[Symbol, float]
+        self.tranche_tiers = {}     # tranche_idx -> dict[Symbol, str]
+        self._daily_eq = []         # (datetime, equity) strictly on SPY trading sessions
+        self._last_eq_date = None
         self.news_symbols = {}
         self.rebalance_count = 0
         self.scale_trade_count = 0
         self.hedge_trade_count = 0
+        self.spy_overlay_trade_count = 0
         self._diag_stats = []
         self._funnel_sum = {}
         self._ttm_src_sum = {"q4": 0, "ytd": 0, "ann": 0, "miss": 0}
@@ -466,8 +665,11 @@ class ProjectTridentV3(QCAlgorithm):
 
         self.debug(
             f"Initialized ProjectTridentV3 | book={self.book_mode} | margin={self.margin_mode}({self.equity_leverage:.0f}x) "
-            f"| scale={self.scale_mode} | st={self.cfg['sigma_target']:.2f} | cash_sweep={self.cash_sweep_ticker} "
-            f"| costs={self.cost_model} | llm={self.enable_llm}"
+            f"| scale={self.scale_mode} | st={self.cfg['sigma_target']:.2f} | defB={self.defensive_blend:.2f} "
+            f"| tr={self.rebalance_tranches} | tight={self.tight_caps} | rev5={self.rev5_cap:.2f} "
+            f"| mom6={self.mom6_weight:.2f} | fm={self.fund_mom_weight:.2f} | shF={self.short_sleeve_frac:.2f} "
+            f"| shStop={self.short_stop_loss:.2f} | spyOv={self.spy_overlay_vol:.2f}(max={self.spy_overlay_max:.2f},bm={self.spy_overlay_bear_mult:.2f}) "
+            f"| cash_sweep={self.cash_sweep_ticker} | costs={self.cost_model} | llm={self.enable_llm}"
         )
 
     def _custom_security_initializer(self, security) -> None:
@@ -516,6 +718,13 @@ class ProjectTridentV3(QCAlgorithm):
         nxt = self.securities[self.spy].exchange.hours.get_next_market_open(self.time, False)
         return (nxt.year, nxt.month)
 
+    def _target_rebal_key(self):
+        """(year, month, tranche_idx) for the upcoming execution session (2 tranches split at day 15)."""
+        nxt = self.securities[self.spy].exchange.hours.get_next_market_open(self.time, False)
+        if self.rebalance_tranches == 2:
+            return (nxt.year, nxt.month, 0 if nxt.day < 15 else 1)
+        return (nxt.year, nxt.month, 0)
+
     # ------------------------------------------------------------------
     # Universe Selection: Daily Coarse Tracker + Monthly Fine V3 Scorer
     # ------------------------------------------------------------------
@@ -532,7 +741,7 @@ class ProjectTridentV3(QCAlgorithm):
             stale_cut = d_ord - 120
             stale_syms = [
                 s for s, lo in list(seen_map.items())
-                if lo < stale_cut and s not in self.held_target_symbols and s not in self.last_eligible_symbols
+                if lo < stale_cut and s not in self.held_target_symbols and s not in self.held_short_symbols and s not in self.last_eligible_symbols
             ]
             for s in stale_syms:
                 px_hist.pop(s, None)
@@ -546,11 +755,12 @@ class ProjectTridentV3(QCAlgorithm):
                 self.share_last.pop(s, None)
 
         month_key = self._target_month_key()
+        rebal_key = self._target_rebal_key()
         warming = self.is_warming_up
         if warming:
             need_monthly = self._warm_month != month_key
         else:
-            need_monthly = (self.last_rebalance_month != month_key) and (self.pending_rebalance is None)
+            need_monthly = (self.last_rebalance_key != rebal_key) and (self.pending_rebalance is None)
         coarse_candidates = [] if need_monthly else None
 
         for c in coarse:
@@ -688,12 +898,13 @@ class ProjectTridentV3(QCAlgorithm):
 
     def fine_selection(self, fine):
         month_key = self._target_month_key()
+        rebal_key = self._target_rebal_key()
         if self.fund_source == "fmp":
             fine = self._fmp_wrap(list(fine))
         if self.is_warming_up:
             self._record_statement_history(fine, month_key)
             return []
-        if self.last_rebalance_month == month_key or self.pending_rebalance is not None:
+        if self.last_rebalance_key == rebal_key or self.pending_rebalance is not None:
             return Universe.UNCHANGED
 
         d_ord = self.time.date().toordinal()
@@ -735,7 +946,7 @@ class ProjectTridentV3(QCAlgorithm):
             self._bootstrap_price_history(need_bootstrap)
 
         # Step 3: Attach causal price/liquidity features & enforce PIT eligibility rules
-        spy_lret_map = self.spy_lret_by_ord if self.cfg["defensive_factors"] else None
+        spy_lret_map = self.spy_lret_by_ord if self.defensive_blend > 0.0 else None
         records = []
         for row in candidates:
             sym = row["symbol"]
@@ -764,6 +975,7 @@ class ProjectTridentV3(QCAlgorithm):
                 mom_12_1 = float(closes[-21] / closes[-252] - 1.0)
             else:
                 mom_12_1 = np.nan
+            mom_6_1 = float(closes[-22] / closes[-127] - 1.0) if (n_px >= 127 and closes[-127] > 0.0) else np.nan
 
             lr = np.diff(np.log(np.maximum(closes, 1e-12)))
             vol_126 = float(np.std(lr[-126:], ddof=1) * math.sqrt(252.0)) if len(lr) >= 100 else np.nan
@@ -774,13 +986,16 @@ class ProjectTridentV3(QCAlgorithm):
             ivol_126 = np.nan
             if spy_lret_map is not None and len(lr) >= 100:
                 ivol_126 = self._compute_ivol_126(ords[-127:], lr[-126:], spy_lret_map, self.spy_log_rets)
+            ret_5d = float(closes[-1] / closes[-6] - 1.0) if (n_px >= 6 and closes[-6] > 0.0) else np.nan
 
             row["adv20"] = adv20
             row["mom_12_1"] = mom_12_1
+            row["mom_6_1"] = mom_6_1
             row["vol_126"] = vol_126
             row["vol_63"] = vol_63
             row["dd_504"] = dd_504
             row["ivol_126"] = ivol_126
+            row["ret_5d"] = ret_5d
             records.append(row)
 
         # One share class per company, the most liquid one (local drop_secondary_classes). The vendor's
@@ -805,28 +1020,61 @@ class ProjectTridentV3(QCAlgorithm):
             return Universe.UNCHANGED
 
         # Step 4: Full V3 Phase 1 + Layer 1 Cross-Sectional Scoring & Weight Construction
-        base_w, adv_map, tier_map, p1_diag = self._score_and_construct_targets(records)
-        if base_w.empty:
+        tranche_idx = rebal_key[2]
+        held_buf = self.tranche_held.get(tranche_idx, set()) if self.rebalance_tranches == 2 else self.held_target_symbols
+        tranche_w, new_adv, new_tier_map, p1_diag = self._score_and_construct_targets(records, held_buf=held_buf)
+        if tranche_w.empty:
             self.debug(f"Skip fine_selection {self.time.date()}: empty target weights ({p1_diag})")
             return Universe.UNCHANGED
 
-        # Cap-matched hedge composition from PIT cap tiers of target weights
-        w_large = float(sum(w for s, w in base_w.items() if tier_map.get(s) == "large"))
-        w_small = float(sum(w for s, w in base_w.items() if tier_map.get(s) == "small"))
-        w_mid = max(0.0, float(base_w.sum()) - w_large - w_small)
+        tranche_new_w = {s: float(w) for s, w in tranche_w.items()}
+        combined_w, adv_map, carried_tiers = self._blend_tranches(
+            tranche_idx, tranche_new_w, new_adv, new_tier_map, eligible_syms
+        )
+        all_tiers = dict(carried_tiers)
+        for row in records:
+            all_tiers[row["symbol"]] = row["cap_tier"]
+
+        # Retrieve single-stock short sleeve & guarantee zero long/short overlap
+        raw_short_w, raw_short_adv = self._last_short_result
+        short_w = {}
+        short_adv_map = {}
+        if self.short_sleeve_frac > 0.0 and raw_short_w:
+            for s, w in raw_short_w.items():
+                if s not in combined_w and float(w) > 0.0:
+                    short_w[s] = float(w)
+                    short_adv_map[s] = float(raw_short_adv.get(s, 0.0))
+            sh_sum = sum(short_w.values())
+            if sh_sum > 1e-9:
+                short_w = {s: w / sh_sum for s, w in short_w.items()}
+            else:
+                short_w, short_adv_map = {}, {}
+
+        # Cap-matched hedge composition from PIT cap tiers of combined target weights
+        tot_w = float(sum(combined_w.values()))
+        w_large = float(sum(w for s, w in combined_w.items() if all_tiers.get(s) == "large"))
+        w_small = float(sum(w for s, w in combined_w.items() if all_tiers.get(s) == "small"))
+        w_mid = max(0.0, tot_w - w_large - w_small)
         w_spy_cm = w_large + 0.5 * w_mid
         w_iwm_cm = w_small + 0.5 * w_mid
-        n_l = sum(1 for s in base_w.index if tier_map.get(s) == "large")
-        n_m = sum(1 for s in base_w.index if tier_map.get(s) == "mid")
-        n_s = sum(1 for s in base_w.index if tier_map.get(s) == "small")
+        n_l = sum(1 for s in combined_w if all_tiers.get(s) == "large")
+        n_m = sum(1 for s in combined_w if all_tiers.get(s) == "mid")
+        n_s = sum(1 for s in combined_w if all_tiers.get(s) == "small")
 
         self.pending_rebalance = {
             "month_key": month_key,
-            "base_w": {s: float(w) for s, w in base_w.items()},
-            "adv20": {s: float(adv_map.get(s, 0.0)) for s in base_w.index},
+            "rebal_key": rebal_key,
+            "tranche_idx": tranche_idx,
+            "tranche_new_w": tranche_new_w,
+            "tranche_new_adv": {s: float(new_adv.get(s, 0.0)) for s in tranche_new_w},
+            "tranche_new_tiers": {s: new_tier_map.get(s, "mid") for s in tranche_new_w},
+            "base_w": combined_w,
+            "adv20": {s: float(adv_map.get(s, 0.0)) for s in combined_w},
+            "short_w": short_w,
+            "short_adv20": short_adv_map,
             "w_spy_cm": w_spy_cm,
             "w_iwm_cm": w_iwm_cm,
-            "tiers": {row["symbol"]: row["cap_tier"] for row in records},
+            "tiers": all_tiers,
             "funnel": " ".join(f"{k}={v}" for k, v in fun.items()),
             "funnel_dict": dict(fun),
             "ttm_src": {
@@ -843,13 +1091,41 @@ class ProjectTridentV3(QCAlgorithm):
             "cap_mix": f"{n_l}/{n_m}/{n_s}",
         }
 
-        # Subscribe ONLY to target + currently invested long equities (fast cloud execution!)
-        invested_longs = {
+        # Subscribe ONLY to target + short + currently invested equities (fast cloud execution!)
+        invested_eq = {
             kvp.key for kvp in self.portfolio
             if kvp.value.invested and kvp.key not in self.reserved_symbols
         }
-        selected = set(base_w.index) | invested_longs | self.held_target_symbols
+        selected = set(combined_w.keys()) | set(short_w.keys()) | invested_eq | self.held_target_symbols | self.held_short_symbols
         return list(selected)
+
+    def _blend_tranches(self, tranche_idx: int, new_w: dict, new_adv: dict, new_tiers: dict, eligible_syms: set):
+        """Combine the newly scored tranche with the carried other tranche (50/50 when rebalance_tranches=2)."""
+        other_idx = 1 - tranche_idx
+        if self.rebalance_tranches != 2 or other_idx not in self.tranche_w:
+            return dict(new_w), {s: float(new_adv.get(s, 0.0)) for s in new_w}, dict(new_tiers)
+        raw_other = self.tranche_w.get(other_idx) or {}
+        other_w = {}
+        for s, w in raw_other.items():
+            if w <= 0.0:
+                continue
+            if s in eligible_syms or (self.securities.contains_key(s) and self._can_trade(s)):
+                other_w[s] = float(w)
+        o_sum = sum(other_w.values())
+        if o_sum <= 1e-9:
+            return dict(new_w), {s: float(new_adv.get(s, 0.0)) for s in new_w}, dict(new_tiers)
+        other_w = {s: w / o_sum for s, w in other_w.items()}
+        combined = {}
+        for s in set(new_w) | set(other_w):
+            w = 0.5 * float(new_w.get(s, 0.0)) + 0.5 * float(other_w.get(s, 0.0))
+            if w > 0.0:
+                combined[s] = w
+        other_adv = self.tranche_adv20.get(other_idx) or {}
+        adv_merged = {s: float(new_adv.get(s, other_adv.get(s, 0.0))) for s in combined}
+        other_tiers = self.tranche_tiers.get(other_idx) or {}
+        tier_merged = dict(other_tiers)
+        tier_merged.update(new_tiers)
+        return combined, adv_merged, tier_merged
 
     def _record_statement_history(self, fine, month_key) -> None:
         """Warm-up only: store monthly share counts and quarterly statements. Never selects or trades."""
@@ -1489,6 +1765,7 @@ class ProjectTridentV3(QCAlgorithm):
             "is_cyc": is_cyc,
             "mcap": mcap,
             "cap_tier": cap_tier,
+            "raw_px": float(f.price or 0.0),
             "dv_fallback": float(f.dollar_volume or 0.0),
             "ttm_src": ttm_src,
             "cf_ttm_src": cf_ttm_src,
@@ -1737,8 +2014,9 @@ class ProjectTridentV3(QCAlgorithm):
     # ------------------------------------------------------------------
     # Exact V3 Phase 1 + Layer 1 Cross-Sectional Scoring & Capping
     # ------------------------------------------------------------------
-    def _score_and_construct_targets(self, records: list):
+    def _score_and_construct_targets(self, records: list, held_buf: set = None):
         df = pd.DataFrame(records)
+        held_set = self.held_target_symbols if held_buf is None else held_buf
 
         # 1. Value composite (4 metrics, min 3 valid, 50% sector / 50% universe)
         vcols = ["ey", "bp", "fcf_yield", "ocf_yield"]
@@ -1802,15 +2080,38 @@ class ProjectTridentV3(QCAlgorithm):
 
         df["vq_score"] = df["vq_score_raw"] - sc_soft_pen - peak_pen - oplev_pen
 
-        # 6. Momentum & Low-Vol Factors (standard vs defensive def60)
-        if self.cfg["defensive_factors"]:
+        # 5b. Fundamental Momentum (reward improving margin_mom & rev_growth_chg)
+        if self.fund_mom_weight > 0.0:
+            mm_z = self._zscore_winsor(df["margin_mom"]).clip(-3.0, 3.0)
+            rg_z = self._zscore_winsor(df["rev_growth_chg"]).clip(-3.0, 3.0)
+            fm_mat = pd.concat([mm_z, rg_z], axis=1)
+            fm_raw = fm_mat.mean(axis=1).where(fm_mat.notna().sum(axis=1) >= 1)
+            df["vq_score"] = df["vq_score"] + self.fund_mom_weight * self._plain_z(fm_raw).fillna(0.0)
+
+        # 6. Momentum & Low-Vol Factors (multi-horizon 6-1/12-1 + optional defensive blend)
+        db = float(self.defensive_blend)
+        if db < 1.0:
+            mom_12_z = self._zscore_winsor(df["mom_12_1"]).clip(-4.0, 4.0)
+            if self.mom6_weight > 0.0 and "mom_6_1" in df.columns:
+                mom_6_z = self._zscore_winsor(df["mom_6_1"]).clip(-4.0, 4.0)
+                mom_raw = (1.0 - self.mom6_weight) * mom_12_z + self.mom6_weight * mom_6_z.fillna(mom_12_z)
+            else:
+                mom_raw = mom_12_z
+            lv_raw = self._zscore_winsor(-df["vol_126"]).clip(-4.0, 4.0)
+        if db > 0.0:
             df["neg_log_ivol"] = -np.log(df["ivol_126"].where(df["ivol_126"] > 0))
             df["mom_sharpe"] = df["mom_12_1"] / df["vol_126"].clip(lower=0.10)
-            df["mom_factor"] = self._blended_z(df, "mom_sharpe")
-            df["lv_factor"] = self._blended_z(df, "neg_log_ivol")
+            mom_def = self._blended_z(df, "mom_sharpe")
+            lv_def = self._blended_z(df, "neg_log_ivol")
+        if db >= 1.0:
+            df["mom_factor"] = mom_def
+            df["lv_factor"] = lv_def
+        elif db <= 0.0:
+            df["mom_factor"] = mom_raw
+            df["lv_factor"] = lv_raw
         else:
-            df["mom_factor"] = self._zscore_winsor(df["mom_12_1"]).clip(-4.0, 4.0)
-            df["lv_factor"] = self._zscore_winsor(-df["vol_126"]).clip(-4.0, 4.0)
+            df["mom_factor"] = (1.0 - db) * mom_raw + db * mom_def.fillna(mom_raw)
+            df["lv_factor"] = (1.0 - db) * lv_raw + db * lv_def.fillna(lv_raw)
 
         # 7. Phase 1 Pass Filter (V3: fallen_hard=False, never drops fallen-growth!)
         val_ok = df["value_z"].notna()
@@ -1842,22 +2143,34 @@ class ProjectTridentV3(QCAlgorithm):
         if sl.empty:
             return pd.Series(dtype=float), {}, {}, n_p1_pass
 
-        # 10. Turnover-Buffered Top-N Selection (V3 core: N=50 / buf=150; def60: N=60 / buf=180)
+        # 10. Turnover-Buffered Top-N Selection + 5d entry reversal guard (never force-sells held winners)
         top_n = self.cfg["top_n"]
         buf_rank = self.cfg["buffer_rank"]
         ranked_syms = sl["symbol"].tolist()
         rank_map = {s: idx + 1 for idx, s in enumerate(ranked_syms)}
+        ret5_map = sl.set_index("symbol")["ret_5d"].to_dict() if "ret_5d" in sl.columns else {}
         keep = [
             s for s in ranked_syms
-            if s in self.held_target_symbols and rank_map[s] <= buf_rank
+            if s in held_set and rank_map[s] <= buf_rank
         ][:top_n]
         keep_set = set(keep)
+        deferred = []
         for s in ranked_syms:
             if len(keep) >= top_n:
                 break
-            if s not in keep_set:
-                keep.append(s)
-                keep_set.add(s)
+            if s in keep_set:
+                continue
+            r5 = ret5_map.get(s, np.nan)
+            if self.rev5_cap > 0.0 and r5 is not None and np.isfinite(r5) and float(r5) > self.rev5_cap:
+                deferred.append(s)
+                continue
+            keep.append(s)
+            keep_set.add(s)
+        for s in deferred:
+            if len(keep) >= top_n:
+                break
+            keep.append(s)
+            keep_set.add(s)
 
         sli = sl.set_index("symbol").loc[keep]
 
@@ -1870,11 +2183,90 @@ class ProjectTridentV3(QCAlgorithm):
         else:
             raw_w = pd.Series(1.0, index=sli.index, dtype=float)
 
-        # 12. Iterative Single-Name (5%/3%) & Sector (25%) Capping at gross=1.0
+        # 12. Iterative Single-Name & Sector Capping at gross=1.0
         base_w = self._cap_weights(raw_w, sli["cap_tier"], sli["sector"], gross=1.0)
         adv_map = sli["adv20"].to_dict()
         tier_map = sli["cap_tier"].to_dict()
+
+        # 13. Liquid Single-Stock Short Sleeve (stored on self to preserve 4-tuple return signature)
+        if self.short_sleeve_frac > 0.0:
+            sw, s_adv = self._select_short_targets(df, set(base_w.index), self.held_short_symbols)
+            self._last_short_result = ({s: float(w) for s, w in sw.items()}, s_adv)
+        else:
+            self._last_short_result = ({}, {})
+
         return base_w, adv_map, tier_map, p1_diag
+
+    def _select_short_targets(self, df: pd.DataFrame, long_syms: set, held_short_buf: set):
+        """Select bottom-ranked liquid mid/large-cap anti-squeeze short basket summing to 1.0."""
+        px_ok = (df["raw_px"] >= self.SHORT_PRICE_FLOOR) if "raw_px" in df.columns else pd.Series(True, index=df.index)
+        mask = (
+            (~df["symbol"].isin(long_syms))
+            & (df["mcap"] >= self.SHORT_MCAP_MIN)
+            & (df["adv20"] >= self.SHORT_ADV_MIN)
+            & px_ok
+            & df["vol_126"].notna()
+            & (df["vol_126"] <= self.SHORT_MAX_VOL)
+            & df["value_z"].notna()
+            & df["quality_z"].notna()
+        )
+        s_df = df[mask].copy()
+        if len(s_df) < 15:
+            return pd.Series(dtype=float), {}
+
+        vq_z = self._plain_z(s_df["vq_score"])
+        mom_z = self._plain_z(s_df["mom_factor"].fillna(0.0))
+        lv_z = self._plain_z(s_df["lv_factor"].fillna(0.0))
+        p2_s = self.W_VQ * vq_z + self.W_MOM * mom_z + self.W_LOWVOL * lv_z
+
+        dil_pos = self._zscore_winsor(s_df["dilution_yoy"].clip(lower=0.0)).clip(0.0, 3.0).fillna(0.0)
+        neg_eq = s_df["neg_equity"].fillna(False).astype(float)
+        s_df["short_score"] = -p2_s + 0.20 * dil_pos + 0.15 * neg_eq
+
+        cand_lim = min(len(s_df), self.SHORT_BUF_RANK + 40)
+        sl = s_df.sort_values(["short_score", "ticker"], ascending=[False, True]).head(cand_lim).reset_index(drop=True)
+        top_n = min(self.SHORT_TOP_N, len(sl))
+        buf_rank = self.SHORT_BUF_RANK
+        ranked_syms = sl["symbol"].tolist()
+        rank_map = {s: idx + 1 for idx, s in enumerate(ranked_syms)}
+        ret5_map = sl.set_index("symbol")["ret_5d"].to_dict() if "ret_5d" in sl.columns else {}
+
+        keep = [
+            s for s in ranked_syms
+            if s in held_short_buf and rank_map[s] <= buf_rank
+        ][:top_n]
+        keep_set = set(keep)
+        deferred = []
+        for s in ranked_syms:
+            if len(keep) >= top_n:
+                break
+            if s in keep_set:
+                continue
+            r5 = ret5_map.get(s, np.nan)
+            if self.rev5_cap > 0.0 and r5 is not None and np.isfinite(r5) and float(r5) < -self.rev5_cap:
+                deferred.append(s)
+                continue
+            keep.append(s)
+            keep_set.add(s)
+        for s in deferred:
+            if len(keep) >= top_n:
+                break
+            keep.append(s)
+            keep_set.add(s)
+
+        sli = sl.set_index("symbol").loc[keep]
+        v = sli["vol_63"].fillna(sli["vol_126"]).fillna(0.35).clip(0.12, 1.50)
+        raw_w = 1.0 / v
+        name_cap = max(self.SHORT_CAP_NAME, 1.0 / max(len(keep), 1) * 1.15) if len(keep) * self.SHORT_CAP_NAME < 1.0 else self.SHORT_CAP_NAME
+        sw = self._cap_weights(
+            raw_w, sli["cap_tier"], sli["sector"], gross=1.0,
+            cap_lm_override=name_cap, cap_small_override=name_cap, cap_sector_override=self.SHORT_CAP_SECTOR,
+        )
+        sw_sum = float(sw.sum())
+        if sw_sum > 1e-9:
+            sw = sw / sw_sum
+        s_adv = {s: float(val) for s, val in sli["adv20"].to_dict().items() if s in sw.index}
+        return sw, s_adv
 
     # ------------------------------------------------------------------
     # Optional Phase 3 Gemini Flash-Lite Scoring (V3: sentiment_score * 0.25)
@@ -1956,13 +2348,21 @@ class ProjectTridentV3(QCAlgorithm):
         r_iwm = np.nan
         bar_date = self.time.date()
 
-        # Drop any delisted equity cleanly from shadow state
+        # Drop any delisted equity cleanly from shadow, short-sleeve, and tranche state
         delistings = getattr(slice, "delistings", None)
         if delistings:
             for dsym in list(delistings.keys()):
                 self.shadow_w.pop(dsym, None)
+                self.shadow_short_w.pop(dsym, None)
                 self.base_targets.pop(dsym, None)
+                self.base_short_targets.pop(dsym, None)
                 self.held_target_symbols.discard(dsym)
+                self.held_short_symbols.discard(dsym)
+                self.short_entry_px.pop(dsym, None)
+                for tw in self.tranche_w.values():
+                    tw.pop(dsym, None)
+                for th in self.tranche_held.values():
+                    th.discard(dsym)
 
         if slice.bars.contains_key(self.spy):
             spy_bar = slice.bars[self.spy]
@@ -1988,6 +2388,11 @@ class ProjectTridentV3(QCAlgorithm):
 
         if self.is_warming_up:
             return
+
+        # Record strictly SPY-trading-day equity curve for accurate 252-day Sharpe diagnostics
+        if slice.bars.contains_key(self.spy) and self._last_eq_date != bar_date:
+            self._last_eq_date = bar_date
+            self._daily_eq.append((self.time, float(self.portfolio.total_portfolio_value)))
 
         # Update shadow unscaled long portfolio & Layer 2/3 causal signals on completed session bars
         if self.shadow_w and self.last_bar_date != bar_date and slice.bars.contains_key(self.spy):
@@ -2042,7 +2447,7 @@ class ProjectTridentV3(QCAlgorithm):
         return (v * 0.05, 0.06, 0.88, 0.06)
 
     def _update_shadow_unscaled_book(self, slice: Slice) -> float:
-        """Compute daily close-to-close return of the unscaled (g=1.0) base long book for causal risk signals."""
+        """Compute daily close-to-close return of the unscaled (g=1.0) base long minus short sleeve."""
         port_ret = 0.0
         new_w = {}
         rebal_day = self.shadow_rebalanced_today
@@ -2069,11 +2474,36 @@ class ProjectTridentV3(QCAlgorithm):
         denom = 1.0 + port_ret
         if denom > 1e-6 and new_w:
             self.shadow_w = {s: w / denom for s, w in new_w.items()}
-        return float(port_ret)
+
+        short_ret = 0.0
+        if self.shadow_short_w:
+            s_tot = sum(w for w in self.shadow_short_w.values() if w > 0.0)
+            if s_tot > 1e-9:
+                new_sw = {}
+                for s, w in self.shadow_short_w.items():
+                    if w <= 0.0:
+                        continue
+                    r_i = 0.0
+                    if slice.bars.contains_key(s):
+                        bar = slice.bars[s]
+                        c_now = float(bar.close)
+                        prev_c = self.shadow_prev_px.get(s)
+                        if prev_c is not None and prev_c > 0.0 and c_now > 0.0:
+                            r_i = c_now / prev_c - 1.0
+                        if c_now > 0.0 and math.isfinite(c_now):
+                            self.shadow_prev_px[s] = c_now
+                    r_i = float(np.clip(r_i, -0.95, 5.0))
+                    short_ret += w * r_i
+                    new_sw[s] = w * (1.0 + r_i)
+                s_unit_denom = 1.0 + (short_ret / s_tot)
+                if s_unit_denom > 1e-6 and new_sw:
+                    self.shadow_short_w = {s: w / s_unit_denom for s, w in new_sw.items()}
+
+        return float(port_ret - short_ret)
 
     def _shadow_rebalance_day(self, slice: Slice) -> float:
         """Rebalance session as in the local simulator: old weights earn close(t-1)->open(t), costs are paid on the
-        traded weight at the open, new weights earn open(t)->close(t)."""
+        traded weight at the open, new weights earn open(t)->close(t). Includes short sleeve when active."""
         def leg(s, use_open_base: bool):
             if not slice.bars.contains_key(s):
                 return 0.0
@@ -2086,22 +2516,52 @@ class ProjectTridentV3(QCAlgorithm):
                 r = o / p - 1.0 if (p and o > 0.0) else 0.0
             return float(np.clip(r, -0.95, 5.0))
 
-        overnight = {s: w * (1.0 + leg(s, False)) for s, w in self.shadow_prev_w.items()}
-        g_on = 1.0 + sum(overnight.values()) - sum(self.shadow_prev_w.values())
-        drifted = {s: v / g_on for s, v in overnight.items()} if g_on > 1e-6 else {}
-        cost = sum(
-            abs(self.shadow_w.get(s, 0.0) - drifted.get(s, 0.0)) * self._cost_rt_bps(s) / 2.0 / 1e4
-            for s in set(self.shadow_w) | set(drifted)
+        overnight_l = {s: w * (1.0 + leg(s, False)) for s, w in self.shadow_prev_w.items()}
+        r_on_l = sum(overnight_l.values()) - sum(self.shadow_prev_w.values())
+        g_on_l = 1.0 + r_on_l
+        drifted_l = {s: v / g_on_l for s, v in overnight_l.items()} if g_on_l > 1e-6 else {}
+        cost_l = sum(
+            abs(self.shadow_w.get(s, 0.0) - drifted_l.get(s, 0.0)) * self._cost_rt_bps(s) / 2.0 / 1e4
+            for s in set(self.shadow_w) | set(drifted_l)
         )
+
+        # Short sleeve overnight & turnover cost
+        r_on_s = 0.0
+        cost_s = 0.0
+        if self.shadow_prev_short_w or self.shadow_short_w:
+            overnight_s = {s: w * (1.0 + leg(s, False)) for s, w in self.shadow_prev_short_w.items()}
+            r_on_s = sum(overnight_s.values()) - sum(self.shadow_prev_short_w.values())
+            prev_s_tot = sum(self.shadow_prev_short_w.values())
+            s_on_denom = (1.0 + r_on_s / prev_s_tot) if prev_s_tot > 1e-9 else 1.0
+            drifted_s = {s: v / s_on_denom for s, v in overnight_s.items()} if s_on_denom > 1e-6 else {}
+            cost_s = sum(
+                abs(self.shadow_short_w.get(s, 0.0) - drifted_s.get(s, 0.0)) * self._cost_rt_bps(s) / 2.0 / 1e4
+                for s in set(self.shadow_short_w) | set(drifted_s)
+            )
+
+        g_on = max(1.0 + r_on_l - r_on_s, 0.0)
         new_w = {s: w * (1.0 + leg(s, True)) for s, w in self.shadow_w.items()}
-        g_id = 1.0 + sum(new_w.values()) - sum(self.shadow_w.values()) - cost
-        if g_id > 1e-6:
-            self.shadow_w = {s: v / g_id for s, v in new_w.items()}
-        for s in self.shadow_w:
+        r_id_l = sum(new_w.values()) - sum(self.shadow_w.values())
+        g_id_l = 1.0 + r_id_l
+        if g_id_l > 1e-6:
+            self.shadow_w = {s: v / g_id_l for s, v in new_w.items()}
+
+        r_id_s = 0.0
+        if self.shadow_short_w:
+            new_sw = {s: w * (1.0 + leg(s, True)) for s, w in self.shadow_short_w.items()}
+            r_id_s = sum(new_sw.values()) - sum(self.shadow_short_w.values())
+            cur_s_tot = sum(self.shadow_short_w.values())
+            s_id_denom = (1.0 + r_id_s / cur_s_tot) if cur_s_tot > 1e-9 else 1.0
+            if s_id_denom > 1e-6:
+                self.shadow_short_w = {s: v / s_id_denom for s, v in new_sw.items()}
+
+        for s in set(self.shadow_w) | set(self.shadow_short_w):
             if slice.bars.contains_key(s) and float(slice.bars[s].close) > 0.0:
                 self.shadow_prev_px[s] = float(slice.bars[s].close)
         self.shadow_prev_w = {}
-        return float(max(g_on, 0.0) * g_id - 1.0)
+        self.shadow_prev_short_w = {}
+        g_id = 1.0 + r_id_l - r_id_s - cost_l - cost_s
+        return float(g_on * g_id - 1.0)
 
     def _update_causal_risk_state(self, r_u: float, r_spy: float, r_iwm: float) -> None:
         """Advance all causal Layer 2 (S_port) and Layer 3 (EWMA vols, rolling beta, CPPI) for session t+1."""
@@ -2139,7 +2599,7 @@ class ProjectTridentV3(QCAlgorithm):
                 vb = float(np.var(b_arr))
                 if vb > 1e-14:
                     cov = float(np.mean((p_arr - p_arr.mean()) * (b_arr - b_arr.mean())))
-                    self.beta_iwm = float(np.clip(cov / vb, self.BETA_CLIP_LO, self.BETA_CLIP_HI))
+                    self.beta_iwm = float(np.clip(cov / vb, self.beta_clip_lo, self.BETA_CLIP_HI))
 
         # 4. Causal Cap-Matched alpha return & EWMA vol (using active w_spy_cm, w_iwm_cm!)
         if np.isfinite(r_spy) and np.isfinite(r_iwm):
@@ -2244,14 +2704,44 @@ class ProjectTridentV3(QCAlgorithm):
                 h_s, h_i = 0.0, 0.0
             return h_s, h_i
 
-        # In strict Reg-T 2x mode, cap g cleanly so L + H never exceeds safe buying power
+        # In strict Reg-T 2x mode, cap g cleanly so L + S + H never exceeds safe buying power
         if self.margin_mode == "reg_t" and hm != "none":
             h_s0, h_i0 = hedges_for(1.0)
-            gross_per_g = 1.0 + h_s0 + h_i0
+            gross_per_g = 1.0 + self.short_sleeve_frac + h_s0 + h_i0
             if gross_per_g > 0.0:
                 g_target = min(g_target, self.max_core_gross / gross_per_g)
 
         return g_target, hedges_for
+
+    def _compute_spy_overlay_target(self) -> float:
+        """Strictly causal VolTarget + MA200 SPY overlay funded by idle cash (uses closes <= t-1)."""
+        if (
+            self.spy_overlay_vol <= 0.0
+            or self.spy_overlay_max <= 0.0
+            or len(self.spy_closes) < 200
+            or len(self.spy_log_rets) < self.SPY_OVERLAY_VOL_WIN
+        ):
+            return 0.0
+        vol21 = float(np.std(self.spy_log_rets[-self.SPY_OVERLAY_VOL_WIN:], ddof=1) * math.sqrt(252.0))
+        if not np.isfinite(vol21) or vol21 <= 1e-6:
+            return 0.0
+        w = float(np.clip(self.spy_overlay_vol / max(vol21, 0.05), 0.0, self.spy_overlay_max))
+        spy_arr = list(self.spy_closes)[-200:]
+        ma200 = sum(spy_arr) / 200.0
+        if spy_arr[-1] < ma200:
+            w *= self.spy_overlay_bear_mult
+        return float(np.clip(w, 0.0, self.spy_overlay_max))
+
+    def _compute_net_spy_target(
+        self, long_w: float, short_stock_w: float, h_spy: float, h_iwm: float, spy_ov: float
+    ) -> float:
+        """Net SPY target (overlay minus any SPY hedge), capped by positive cash and margin headroom."""
+        raw_net = float(spy_ov) - max(0.0, float(h_spy))
+        if raw_net <= 0.0:
+            return raw_net
+        avail_cash = max(0.0, (1.0 - self.cash_reserve_frac) - long_w + short_stock_w + max(0.0, float(h_iwm)))
+        avail_margin = max(0.0, self.max_total_gross_with_sweep - long_w - short_stock_w - max(0.0, float(h_iwm)))
+        return float(min(raw_net, avail_cash, avail_margin))
 
     def on_market_open(self) -> None:
         if self.is_warming_up:
@@ -2272,20 +2762,42 @@ class ProjectTridentV3(QCAlgorithm):
             self.w_spy_cm = reb["w_spy_cm"]
             self.w_iwm_cm = reb["w_iwm_cm"]
             self.last_rebalance_month = reb["month_key"]
+            rebal_key = reb.get("rebal_key", (*reb["month_key"], 0))
+            self.last_rebalance_key = rebal_key
+            t_idx = reb.get("tranche_idx", 0)
+            if "tranche_new_w" in reb:
+                self.tranche_w[t_idx] = dict(reb["tranche_new_w"])
+                self.tranche_held[t_idx] = set(reb["tranche_new_w"].keys())
+                self.tranche_adv20[t_idx] = dict(reb.get("tranche_new_adv", {}))
+                self.tranche_tiers[t_idx] = dict(reb.get("tranche_new_tiers", {}))
             self.tier_by_symbol = reb["tiers"]
             self.held_target_symbols = set(self.base_targets.keys())
+            self.base_short_targets = dict(reb.get("short_w", {}))
+            self.base_short_adv20 = dict(reb.get("short_adv20", {}))
+            self.held_short_symbols = set(self.base_short_targets.keys())
+            self.stopped_shorts = set()
+            self.short_entry_px = {}
+            for s in self.base_short_targets:
+                if self.securities.contains_key(s) and float(self.securities[s].price) > 0.0:
+                    self.short_entry_px[s] = float(self.securities[s].price)
+                else:
+                    pbuf = self.px_hist.get(s)
+                    if pbuf and pbuf[-1][1] > 0.0:
+                        self.short_entry_px[s] = float(pbuf[-1][1])
 
             g_target, hedges_for = self._compute_target_scale_and_hedges(self.w_spy_cm, self.w_iwm_cm)
             if self.scale_mode == "monthly_brake" or self.held_scale is None or abs(g_target - self.held_scale) >= self.scale_deadband - 1e-12:
                 self.held_scale = g_target
             h_spy, h_iwm = hedges_for(self.held_scale)
 
-            # Reset shadow unscaled book to base_targets at rebalance open & seed prior adjusted closes
+            # Reset shadow unscaled L/S book to base_targets / base_short_targets & seed prior closes
             self.shadow_prev_w = self.shadow_w
+            self.shadow_prev_short_w = self.shadow_short_w
             self.shadow_w = dict(self.base_targets)
+            self.shadow_short_w = {s: w * self.short_sleeve_frac for s, w in self.base_short_targets.items() if w > 0.0}
             self.shadow_rebalanced_today = True
-            for s in self.base_targets:
-                if s in self.shadow_prev_w and s in self.shadow_prev_px:
+            for s in set(self.base_targets) | set(self.shadow_short_w):
+                if (s in self.shadow_prev_w or s in self.shadow_prev_short_w) and s in self.shadow_prev_px:
                     continue
                 pbuf = self.px_hist.get(s)
                 if pbuf and pbuf[-1][1] > 0.0:
@@ -2294,11 +2806,25 @@ class ProjectTridentV3(QCAlgorithm):
                     self.shadow_prev_px[s] = float(self.securities[s].price)
 
             target_longs = {s: w * self.held_scale for s, w in self.base_targets.items() if w * self.held_scale > 0.0}
-            self._execute_portfolio(target_longs, h_spy, h_iwm, force_hedge=True, is_rebalance=True)
+            target_shorts = {
+                s: w * self.held_scale * self.short_sleeve_frac
+                for s, w in self.base_short_targets.items()
+                if w * self.held_scale * self.short_sleeve_frac > 0.0
+            }
+            raw_spy_ov = self._compute_spy_overlay_target()
+            self._execute_portfolio(
+                target_longs, h_spy, h_iwm, force_hedge=True, is_rebalance=True,
+                target_shorts=target_shorts, spy_overlay_w=raw_spy_ov,
+            )
 
             self.rebalance_count += 1
-            bil_tgt = self._compute_safe_bil_weight(sum(target_longs.values()), h_spy + h_iwm)
-            self._diag_stats.append((reb["n_eligible"], self.held_scale, h_iwm, bil_tgt, self.sigma_alpha_iwm, self.beta_iwm))
+            tot_l_w = sum(target_longs.values())
+            tot_sh_w = sum(target_shorts.values())
+            net_spy_w = self._compute_net_spy_target(tot_l_w, tot_sh_w, h_spy, h_iwm, raw_spy_ov)
+            bil_tgt = self._compute_safe_bil_weight(
+                tot_l_w + max(0.0, net_spy_w), tot_sh_w + max(0.0, -net_spy_w) + max(0.0, h_iwm)
+            )
+            self._diag_stats.append((reb["n_eligible"], self.held_scale, h_iwm, bil_tgt, self.sigma_alpha_iwm, self.beta_iwm, tot_sh_w, net_spy_w))
             for k, v in reb.get("funnel_dict", {}).items():
                 self._funnel_sum[k] = self._funnel_sum.get(k, 0) + v
             for k, v in reb.get("ttm_src", {}).items():
@@ -2326,7 +2852,7 @@ class ProjectTridentV3(QCAlgorithm):
                     self.set_runtime_statistic(f"Book {yr}", " | ".join(self._books[yr]))
                 except Exception as e:
                     self.debug(f"book stat error: {e}")
-            if self.rebalance_count <= 2 or self.time.month == 1:
+            if self.rebalance_count <= 2 or (self.time.month == 1 and rebal_key[2] == 0):
                 ts = reb.get("ttm_src", {})
                 ts_str = f"{ts.get('q4',0)}/{ts.get('ytd',0)}/{ts.get('ann',0)}/{ts.get('miss',0)}"
                 cts = reb.get("cf_ttm_src", {})
@@ -2334,15 +2860,17 @@ class ProjectTridentV3(QCAlgorithm):
                 self.debug(
                     f"Rebalance #{self.rebalance_count} {self.time.date()} | elig={reb['n_eligible']} "
                     f"{reb['p1_diag']} ttm={ts_str} cf_ttm={cts_str} L/M/S={reb['cap_mix']} g={self.held_scale:.2f} "
-                    f"hSPY={h_spy:.2f} hIWM={h_iwm:.2f} BIL={bil_tgt:.2f} beta={self.beta_iwm:.2f} sigA={self.sigma_alpha_iwm:.3f}"
+                    f"shS={tot_sh_w:.2f} netSPY={net_spy_w:+.2f} hIWM={h_iwm:.2f} BIL={bil_tgt:.2f} beta={self.beta_iwm:.2f} sigA={self.sigma_alpha_iwm:.3f}"
                 )
                 self.debug(f"Universe funnel {self.time.date()} | {reb['funnel']}")
-            self._plot_diagnostics(h_spy, h_iwm)
+            self._plot_diagnostics(net_spy_w, h_iwm)
             return
 
-        # Case 2: Intra-Month Scale or Hedge Deadband Check
+        # Case 2: Intra-Month Short Stop-Loss, Scale, Hedge, or SPY Overlay Deadband Check
         if not self.base_targets or self.held_scale is None:
             return
+
+        stopped_any = self._check_short_stop_losses()
 
         g_target, hedges_for = self._compute_target_scale_and_hedges(self.w_spy_cm, self.w_iwm_cm)
         scale_trade = abs(g_target - self.held_scale) >= self.scale_deadband - 1e-12
@@ -2350,38 +2878,108 @@ class ProjectTridentV3(QCAlgorithm):
         h_spy, h_iwm = hedges_for(new_scale)
 
         eq = max(float(self.portfolio.total_portfolio_value), 1.0)
-        cur_h_spy = max(0.0, -float(self.portfolio[self.spy].holdings_value) / eq)
-        cur_h_iwm = max(0.0, -float(self.portfolio[self.iwm].holdings_value) / eq)
-        hedge_trade = (
-            abs(h_spy - cur_h_spy) >= self.hedge_deadband - 1e-12
-            or abs(h_iwm - cur_h_iwm) >= self.hedge_deadband - 1e-12
+        cur_long_w = sum(
+            max(0.0, float(kvp.value.holdings_value)) / eq
+            for kvp in self.portfolio
+            if kvp.value.invested and kvp.key not in self.reserved_symbols
         )
+        cur_sh_stock_w = sum(
+            max(0.0, -float(kvp.value.holdings_value)) / eq
+            for kvp in self.portfolio
+            if kvp.value.invested and kvp.key not in self.reserved_symbols
+        )
+        raw_spy_ov = self._compute_spy_overlay_target()
+        net_spy_w = self._compute_net_spy_target(cur_long_w, cur_sh_stock_w, h_spy, h_iwm, raw_spy_ov)
+        cur_spy_w = float(self.portfolio[self.spy].holdings_value) / eq if self.portfolio.contains_key(self.spy) else 0.0
+        cur_h_iwm = max(0.0, -float(self.portfolio[self.iwm].holdings_value) / eq) if self.portfolio.contains_key(self.iwm) else 0.0
+        spy_db = self.spy_overlay_deadband if self.spy_overlay_vol > 0.0 else self.hedge_deadband
+        spy_trade = (
+            abs(net_spy_w - cur_spy_w) >= spy_db - 1e-12
+            or (abs(net_spy_w) <= 1e-6 and abs(cur_spy_w) > 0.01)
+        )
+        iwm_trade = abs(h_iwm - cur_h_iwm) >= self.hedge_deadband - 1e-12
 
         if scale_trade:
             self.held_scale = new_scale
             self.scale_trade_count += 1
             target_longs = self._build_rescaled_long_targets(new_scale, eq)
-            self._execute_portfolio(target_longs, h_spy, h_iwm, force_hedge=True, is_rebalance=False)
-        elif hedge_trade:
-            self.hedge_trade_count += 1
-            self._execute_hedge_and_sweep(h_spy, h_iwm, force_hedge=True)
+            target_shorts = self._build_rescaled_short_targets(new_scale, eq)
+            self._execute_portfolio(
+                target_longs, h_spy, h_iwm, force_hedge=True, is_rebalance=False,
+                target_shorts=target_shorts, spy_overlay_w=raw_spy_ov,
+            )
+        elif spy_trade or iwm_trade or stopped_any:
+            if spy_trade:
+                self.spy_overlay_trade_count += 1
+            if iwm_trade:
+                self.hedge_trade_count += 1
+            self._execute_hedge_and_sweep(
+                h_spy, h_iwm, force_hedge=False, spy_overlay_w=raw_spy_ov,
+                force_spy=spy_trade, force_iwm=iwm_trade,
+            )
         elif self.cash_etf is not None and self.portfolio.contains_key(self.cash_etf):
             # Guard intra-month margin drift: trim BIL if total gross exceeds safe cap
             cur_bil = max(0.0, float(self.portfolio[self.cash_etf].holdings_value) / eq)
             if cur_bil > 0.001:
-                cur_long_w = sum(
-                    max(0.0, float(kvp.value.holdings_value)) / eq
-                    for kvp in self.portfolio
-                    if kvp.value.invested and kvp.key not in self.reserved_symbols
-                )
-                if (cur_long_w + cur_h_spy + cur_h_iwm + cur_bil) > self.max_total_gross_with_sweep + 0.05:
-                    safe_bil = self._compute_safe_bil_weight(cur_long_w, cur_h_spy + cur_h_iwm)
+                tot_long_w = cur_long_w + max(0.0, cur_spy_w)
+                tot_short_w = cur_sh_stock_w + max(0.0, -cur_spy_w) + cur_h_iwm
+                if (tot_long_w + tot_short_w + cur_bil) > self.max_total_gross_with_sweep + 0.05:
+                    safe_bil = self._compute_safe_bil_weight(tot_long_w, tot_short_w)
                     if safe_bil <= 1e-6:
                         self._order_to_weight(self.cash_etf, 0.0)
                     elif safe_bil < cur_bil - 0.02:
                         self._order_to_weight(self.cash_etf, safe_bil)
 
-        self._plot_diagnostics(h_spy, h_iwm)
+        self._plot_diagnostics(net_spy_w, h_iwm)
+
+    def _check_short_stop_losses(self) -> bool:
+        """Cover any single-stock short rallying >= short_stop_loss above entry price intra-month."""
+        if self.short_stop_loss <= 0.0 or not self.short_entry_px:
+            return False
+        stopped_any = False
+        for kvp in list(self.portfolio):
+            s = kvp.key
+            if s in self.reserved_symbols or not kvp.value.invested or kvp.value.quantity >= 0:
+                continue
+            ep = self.short_entry_px.get(s)
+            if not (ep is not None and ep > 0.0):
+                continue
+            if not self.securities.contains_key(s):
+                continue
+            cur_px = float(self.securities[s].price or 0.0)
+            if cur_px >= ep * (1.0 + self.short_stop_loss):
+                self._order_to_weight(s, 0.0)
+                self.base_short_targets.pop(s, None)
+                self.shadow_short_w.pop(s, None)
+                self.short_entry_px.pop(s, None)
+                self.stopped_shorts.add(s)
+                self.short_stop_count += 1
+                stopped_any = True
+        return stopped_any
+
+    def _build_rescaled_short_targets(self, new_scale: float, eq: float) -> dict:
+        """Preserve drifted relative short weights when rescaling; rebuild from base_short_targets if flat."""
+        if self.short_sleeve_frac <= 0.0 or new_scale <= 1e-9 or not self.base_short_targets:
+            return {}
+        base_s_gross = sum(self.base_short_targets.values()) * self.short_sleeve_frac
+        if base_s_gross <= 1e-9:
+            return {}
+        cur_shorts = {
+            kvp.key: -float(kvp.value.holdings_value) / eq
+            for kvp in self.portfolio
+            if kvp.value.invested and kvp.key not in self.reserved_symbols and kvp.value.holdings_value < 0
+            and kvp.key not in self.stopped_shorts
+        }
+        tot_cur = sum(cur_shorts.values())
+        target_gross = base_s_gross * new_scale
+        if tot_cur > 0.01:
+            ratio = target_gross / tot_cur
+            return {s: w * ratio for s, w in cur_shorts.items()}
+        return {
+            s: w * new_scale * self.short_sleeve_frac
+            for s, w in self.base_short_targets.items()
+            if w * new_scale * self.short_sleeve_frac > 0.0 and s not in self.stopped_shorts
+        }
 
     def _build_rescaled_long_targets(self, new_scale: float, eq: float) -> dict:
         """Preserve drifted relative weights when rescaling; rebuild from base_targets if currently flat."""
@@ -2425,9 +3023,11 @@ class ProjectTridentV3(QCAlgorithm):
             self.market_on_open_order(sym, qty)
 
     def _execute_portfolio(
-        self, target_longs: dict, h_spy: float, h_iwm: float, force_hedge: bool, is_rebalance: bool
+        self, target_longs: dict, h_spy: float, h_iwm: float, force_hedge: bool, is_rebalance: bool,
+        target_shorts: dict = None, spy_overlay_w: float = 0.0,
     ) -> None:
         eq = max(float(self.portfolio.total_portfolio_value), 1.0)
+        target_shorts = target_shorts or {}
 
         # Keep only tradeable symbols with valid seeded prices
         clean_longs = {}
@@ -2442,17 +3042,32 @@ class ProjectTridentV3(QCAlgorithm):
                 scale_fix = desired_tot / clean_tot
                 clean_longs = {s: w * scale_fix for s, w in clean_longs.items()}
 
+        clean_shorts = {}
+        for s, w in target_shorts.items():
+            if s not in clean_longs and self._can_trade(s) and float(w) > 0.0:
+                clean_shorts[s] = float(w)
+        if is_rebalance and clean_shorts and len(clean_shorts) < len(target_shorts):
+            desired_sh = sum(target_shorts.values())
+            clean_sh = sum(clean_shorts.values())
+            if clean_sh > 0.0:
+                scale_fix = desired_sh / clean_sh
+                clean_shorts = {s: w * scale_fix for s, w in clean_shorts.items()}
+
         planned_long_w = sum(clean_longs.values())
-        planned_hedge_w = max(0.0, h_spy) + max(0.0, h_iwm)
-        target_bil = self._compute_safe_bil_weight(planned_long_w, planned_hedge_w)
+        planned_short_w = sum(clean_shorts.values())
+        net_spy_w = self._compute_net_spy_target(planned_long_w, planned_short_w, h_spy, h_iwm, spy_overlay_w)
+        tot_long_w = planned_long_w + max(0.0, net_spy_w)
+        tot_short_w = planned_short_w + max(0.0, -net_spy_w) + max(0.0, h_iwm)
+        target_bil = self._compute_safe_bil_weight(tot_long_w, tot_short_w)
+        spy_db = self.spy_overlay_deadband if self.spy_overlay_vol > 0.0 else self.hedge_deadband
 
         # --- Phase A: Liquidations & Exposure Reductions FIRST (free cash & margin) ---
         for kvp in self.portfolio:
             s = kvp.key
-            if kvp.value.invested and s not in self.reserved_symbols and s not in clean_longs:
+            if kvp.value.invested and s not in self.reserved_symbols and s not in clean_longs and s not in clean_shorts:
                 self._order_to_weight(s, 0.0)
 
-        # Reduce BIL first if we need margin/cash for core portfolio
+        # Reduce BIL first if we need margin/cash for core portfolio or SPY overlay
         if self.cash_etf is not None and self.securities.contains_key(self.cash_etf):
             cur_bil = float(self.portfolio[self.cash_etf].holdings_value) / eq
             if cur_bil > target_bil + self.sweep_deadband or (target_bil <= 1e-6 and cur_bil > 0.001):
@@ -2461,8 +3076,8 @@ class ProjectTridentV3(QCAlgorithm):
                 else:
                     self._order_to_weight(self.cash_etf, target_bil)
 
-        # Cover/reduce excess short hedges first
-        self._apply_hedge_leg(self.spy, h_spy, eq, force_hedge, reduce_only=True)
+        # Cover/reduce excess SPY & IWM legs first
+        self._apply_signed_leg(self.spy, net_spy_w, eq, force_hedge, spy_db, reduce_only=True)
         self._apply_hedge_leg(self.iwm, h_iwm, eq, force_hedge, reduce_only=True)
 
         # Partial sells on overweight long equities
@@ -2471,16 +3086,31 @@ class ProjectTridentV3(QCAlgorithm):
             cur_w = float(self.portfolio[s].holdings_value) / eq if self.portfolio.contains_key(s) else 0.0
             clipped_w = self._adv_clipped_weight(s, cur_w, target_w, eq)
             dw = clipped_w - cur_w
-            if dw <= -self.EQUITY_TRADE_MIN_DW:
+            if dw <= -self.equity_trade_min_dw:
                 self._order_to_weight(s, clipped_w)
-            elif dw >= self.EQUITY_TRADE_MIN_DW:
+            elif dw >= self.equity_trade_min_dw:
                 buys.append((s, clipped_w))
 
-        # --- Phase B: Core Strategy Buys & Short Hedge Increases ---
+        # Partial covers on overweight short equities (negative target weights)
+        short_opens = []
+        for s, target_pos_w in clean_shorts.items():
+            cur_w = float(self.portfolio[s].holdings_value) / eq if self.portfolio.contains_key(s) else 0.0
+            clipped_neg_w = self._adv_clipped_weight(s, cur_w, -target_pos_w, eq)
+            dw = clipped_neg_w - cur_w
+            if dw >= self.equity_trade_min_dw:
+                # Covering part or all of an overweight short reduces risk -> Phase A
+                self._order_to_weight(s, clipped_neg_w)
+            elif dw <= -self.equity_trade_min_dw:
+                short_opens.append((s, clipped_neg_w))
+
+        # --- Phase B: Core Strategy Buys, Short Entries, SPY Overlay & Short Hedge Increases ---
         for s, clipped_w in buys:
             self._order_to_weight(s, clipped_w)
 
-        self._apply_hedge_leg(self.spy, h_spy, eq, force_hedge, reduce_only=False)
+        for s, clipped_neg_w in short_opens:
+            self._order_to_weight(s, clipped_neg_w)
+
+        self._apply_signed_leg(self.spy, net_spy_w, eq, force_hedge, spy_db, reduce_only=False)
         self._apply_hedge_leg(self.iwm, h_iwm, eq, force_hedge, reduce_only=False)
 
         # --- Phase C: Idle Cash Sweep into BIL/SHV LAST ---
@@ -2489,14 +3119,28 @@ class ProjectTridentV3(QCAlgorithm):
             if target_bil > cur_bil + self.sweep_deadband:
                 self._order_to_weight(self.cash_etf, target_bil)
 
-    def _execute_hedge_and_sweep(self, h_spy: float, h_iwm: float, force_hedge: bool) -> None:
+    def _execute_hedge_and_sweep(
+        self, h_spy: float, h_iwm: float, force_hedge: bool,
+        spy_overlay_w: float = 0.0, force_spy: bool = None, force_iwm: bool = None,
+    ) -> None:
         eq = max(float(self.portfolio.total_portfolio_value), 1.0)
+        f_spy = force_hedge if force_spy is None else force_spy
+        f_iwm = force_hedge if force_iwm is None else force_iwm
         cur_long_w = sum(
             max(0.0, float(kvp.value.holdings_value)) / eq
             for kvp in self.portfolio
             if kvp.value.invested and kvp.key not in self.reserved_symbols
         )
-        target_bil = self._compute_safe_bil_weight(cur_long_w, max(0.0, h_spy) + max(0.0, h_iwm))
+        cur_sh_stock_w = sum(
+            max(0.0, -float(kvp.value.holdings_value)) / eq
+            for kvp in self.portfolio
+            if kvp.value.invested and kvp.key not in self.reserved_symbols
+        )
+        net_spy_w = self._compute_net_spy_target(cur_long_w, cur_sh_stock_w, h_spy, h_iwm, spy_overlay_w)
+        tot_long_w = cur_long_w + max(0.0, net_spy_w)
+        tot_short_w = cur_sh_stock_w + max(0.0, -net_spy_w) + max(0.0, h_iwm)
+        target_bil = self._compute_safe_bil_weight(tot_long_w, tot_short_w)
+        spy_db = self.spy_overlay_deadband if self.spy_overlay_vol > 0.0 else self.hedge_deadband
 
         if self.cash_etf is not None and self.securities.contains_key(self.cash_etf):
             cur_bil = float(self.portfolio[self.cash_etf].holdings_value) / eq
@@ -2506,15 +3150,36 @@ class ProjectTridentV3(QCAlgorithm):
                 else:
                     self._order_to_weight(self.cash_etf, target_bil)
 
-        self._apply_hedge_leg(self.spy, h_spy, eq, force_hedge, reduce_only=True)
-        self._apply_hedge_leg(self.iwm, h_iwm, eq, force_hedge, reduce_only=True)
-        self._apply_hedge_leg(self.spy, h_spy, eq, force_hedge, reduce_only=False)
-        self._apply_hedge_leg(self.iwm, h_iwm, eq, force_hedge, reduce_only=False)
+        self._apply_signed_leg(self.spy, net_spy_w, eq, f_spy, spy_db, reduce_only=True)
+        self._apply_hedge_leg(self.iwm, h_iwm, eq, f_iwm, reduce_only=True)
+        self._apply_signed_leg(self.spy, net_spy_w, eq, f_spy, spy_db, reduce_only=False)
+        self._apply_hedge_leg(self.iwm, h_iwm, eq, f_iwm, reduce_only=False)
 
         if self.cash_etf is not None and self.securities.contains_key(self.cash_etf) and self.securities[self.cash_etf].price > 0.0:
             cur_bil = float(self.portfolio[self.cash_etf].holdings_value) / eq
             if target_bil > cur_bil + self.sweep_deadband:
                 self._order_to_weight(self.cash_etf, target_bil)
+
+    def _apply_signed_leg(
+        self, sym, target_w: float, eq: float, force: bool, deadband: float, reduce_only: bool
+    ) -> None:
+        if not self.securities.contains_key(sym) or self.securities[sym].price <= 0.0:
+            return
+        target_w = float(target_w)
+        cur_w = float(self.portfolio[sym].holdings_value) / eq if self.portfolio.contains_key(sym) else 0.0
+        diff = target_w - cur_w
+        if not force and abs(diff) < deadband - 1e-12:
+            return
+        if abs(target_w) <= 1e-6:
+            if reduce_only and abs(cur_w) > 1e-4:
+                self._order_to_weight(sym, 0.0)
+            return
+        is_reduction = abs(target_w) < abs(cur_w) - 0.0025
+        if reduce_only:
+            if is_reduction:
+                self._order_to_weight(sym, target_w)
+        elif (not is_reduction) and abs(diff) > 0.0025:
+            self._order_to_weight(sym, target_w)
 
     def _apply_hedge_leg(self, sym, target_short_w: float, eq: float, force: bool, reduce_only: bool) -> None:
         if not self.securities.contains_key(sym) or self.securities[sym].price <= 0.0:
@@ -2543,7 +3208,7 @@ class ProjectTridentV3(QCAlgorithm):
         return float(min(cash_cap, margin_cap, self.max_bil_weight))
 
     def _adv_clipped_weight(self, sym, cur_w: float, target_w: float, eq: float) -> float:
-        adv = float(self.base_adv20.get(sym, 0.0))
+        adv = float(self.base_adv20.get(sym, 0.0) or self.base_short_adv20.get(sym, 0.0))
         if adv > 0.0 and eq > 0.0:
             max_dw = (self.ADV_PARTICIPATION_CAP * adv) / eq
             return cur_w + float(np.clip(target_w - cur_w, -max_dw, max_dw))
@@ -2591,16 +3256,68 @@ class ProjectTridentV3(QCAlgorithm):
                 )
             self.set_runtime_statistic("Avg gross g", f"{arr[:,1].mean():.2f}")
             self.set_runtime_statistic("Avg BIL", f"{arr[:,3].mean():.2f}")
+            avg_sh = float(arr[:,6].mean()) if arr.shape[1] >= 7 else 0.0
+            avg_spy = float(arr[:,7].mean()) if arr.shape[1] >= 8 else 0.0
+            self.set_runtime_statistic(
+                "Avg SPY/hIWM", f"spy={avg_spy:+.2f} iwm={arr[:,2].mean():.2f} sh={avg_sh:.2f} stops={self.short_stop_count}"
+            )
             if self._year_rets:
                 self.set_runtime_statistic("Year returns", " ".join(f"{y % 100:02d}:{r*100:+.1f}" for y, r in self._year_rets))
         except Exception as e:
             if final:
                 self.debug(f"diag stats error: {e}")
 
+    def _compute_252d_sharpe_diag(self):
+        """Compute true SPY-trading-day 252d Sharpe & LEAN risk-free rate to diagnose reporting differences."""
+        if len(self._daily_eq) < 20:
+            return None
+        dts = [dt for dt, _ in self._daily_eq]
+        eqs = np.array([eq for _, eq in self._daily_eq], dtype=float)
+        if eqs[0] <= 0.0:
+            return None
+        r = eqs[1:] / np.maximum(eqs[:-1], 1e-9) - 1.0
+        n = len(r)
+        sd = float(np.std(r, ddof=1))
+        ann_vol = sd * math.sqrt(252.0)
+        mean_ann = float(np.mean(r)) * 252.0
+        cagr = float((eqs[-1] / eqs[0]) ** (252.0 / n) - 1.0)
+        raw_sh = (float(np.mean(r)) / sd * math.sqrt(252.0)) if sd > 0.0 else 0.0
+        avg_rf = np.nan
+        try:
+            rf_model = getattr(self, "risk_free_interest_rate_model", None)
+            if rf_model is not None:
+                rf_vals = [float(rf_model.get_interest_rate(dt)) for dt in dts]
+                if rf_vals:
+                    avg_rf = float(np.mean(rf_vals))
+        except Exception as e:
+            self.debug(f"rf diag error: {e}")
+        ex_sh = ((mean_ann - avg_rf) / ann_vol) if (np.isfinite(avg_rf) and ann_vol > 0.0) else np.nan
+        cagr_ex_sh = ((cagr - avg_rf) / ann_vol) if (np.isfinite(avg_rf) and ann_vol > 0.0) else np.nan
+        return {
+            "n": n, "cagr": cagr, "mean_ann": mean_ann, "ann_vol": ann_vol,
+            "raw_sh": raw_sh, "ex_sh": ex_sh, "cagr_ex_sh": cagr_ex_sh, "avg_rf": avg_rf,
+        }
+
     def on_end_of_algorithm(self) -> None:
         if self._year_start_eq and self._year_start_eq > 0:
             self._year_rets.append((self._year_start_yr, float(self.portfolio.total_portfolio_value) / self._year_start_eq - 1.0))
         self._publish_diag_stats(final=True)
+        sd = self._compute_252d_sharpe_diag()
+        if sd is not None:
+            if np.isfinite(sd["avg_rf"]):
+                stat_str = (
+                    f"raw={sd['raw_sh']:.2f} ex={sd['ex_sh']:.2f} cagrEx={sd['cagr_ex_sh']:.2f} "
+                    f"rf={sd['avg_rf']*100:.2f}% vol={sd['ann_vol']*100:.1f}% n={sd['n']}"
+                )
+            else:
+                stat_str = f"raw={sd['raw_sh']:.2f} rf=na vol={sd['ann_vol']*100:.1f}% n={sd['n']}"
+            try:
+                self.set_runtime_statistic("252d Sharpe", stat_str[:200])
+            except Exception as e:
+                self.debug(f"252d stat error: {e}")
+            self.debug(
+                f"252d Sharpe Diag | CAGR={sd['cagr']*100:.2f}% meanAnn={sd['mean_ann']*100:.2f}% | {stat_str}"
+            )
         if self._funnel_sum:
             n = max(len(self._diag_stats), 1)
             self.debug("Funnel average per rebalance | " + " ".join(f"{k}={v / n:.0f}" for k, v in self._funnel_sum.items()))
@@ -2613,16 +3330,22 @@ class ProjectTridentV3(QCAlgorithm):
             ts_str = f"{ts['q4']/n_r:.0f}/{ts['ytd']/n_r:.0f}/{ts['ann']/n_r:.0f}/{ts['miss']/n_r:.0f}"
             cts = self._cf_ttm_src_sum
             cts_str = f"{cts['q4']/n_r:.0f}/{cts['ytd']/n_r:.0f}/{cts['ann']/n_r:.0f}/{cts['miss']/n_r:.0f}"
+            avg_sh = float(arr[:,6].mean()) if arr.shape[1] >= 7 else 0.0
+            avg_spy = float(arr[:,7].mean()) if arr.shape[1] >= 8 else 0.0
             self.debug(
                 f"V3 Summary ({self.book_mode} | {self.margin_mode} | scale={self.scale_mode} st={self.cfg['sigma_target']:.2f} "
-                f"| sweep={self.cash_sweep_ticker}): "
-                f"rebs={self.rebalance_count} scale_days={self.scale_trade_count} hedge_days={self.hedge_trade_count} | "
-                f"avg_elig={arr[:,0].mean():.0f} avg_g={arr[:,1].mean():.2f} avg_hIWM={arr[:,2].mean():.2f} "
+                f"defB={self.defensive_blend:.2f} tr={self.rebalance_tranches} tight={self.tight_caps} rev5={self.rev5_cap:.2f} "
+                f"mom6={self.mom6_weight:.2f} fm={self.fund_mom_weight:.2f} shF={self.short_sleeve_frac:.2f} "
+                f"spyOv={self.spy_overlay_vol:.2f} | sweep={self.cash_sweep_ticker}): "
+                f"rebs={self.rebalance_count} scale_days={self.scale_trade_count} hedge_days={self.hedge_trade_count} "
+                f"spy_days={self.spy_overlay_trade_count} sh_stops={self.short_stop_count} | "
+                f"avg_elig={arr[:,0].mean():.0f} avg_g={arr[:,1].mean():.2f} avg_shS={avg_sh:.2f} "
+                f"avg_netSPY={avg_spy:+.2f} avg_hIWM={arr[:,2].mean():.2f} "
                 f"avg_BIL={arr[:,3].mean():.2f} avg_sigA={arr[:,4].mean():.3f} avg_beta={arr[:,5].mean():.2f} "
                 f"avg_ttm(q4/ytd/ann/na)={ts_str} avg_cf_ttm={cts_str}"
             )
 
-    def _plot_diagnostics(self, h_spy: float, h_iwm: float) -> None:
+    def _plot_diagnostics(self, net_spy_w: float, h_iwm: float) -> None:
         iso = self.time.isocalendar()
         wk = (iso[0], iso[1])
         if self._last_plot_week == wk:
@@ -2634,13 +3357,19 @@ class ProjectTridentV3(QCAlgorithm):
             for kvp in self.portfolio
             if kvp.value.invested and kvp.key not in self.reserved_symbols
         )
+        short_stock_w = sum(
+            max(0.0, -float(kvp.value.holdings_value)) / eq
+            for kvp in self.portfolio
+            if kvp.value.invested and kvp.key not in self.reserved_symbols
+        )
         bil_w = (
             max(0.0, float(self.portfolio[self.cash_etf].holdings_value)) / eq
             if (self.cash_etf is not None and self.portfolio.contains_key(self.cash_etf))
             else 0.0
         )
         self.plot("Trident Exposure", "LongGross", round(long_w, 4))
-        self.plot("Trident Exposure", "HedgeSPY", round(h_spy, 4))
+        self.plot("Trident Exposure", "ShortStock", round(short_stock_w, 4))
+        self.plot("Trident Exposure", "NetSPY", round(net_spy_w, 4))
         self.plot("Trident Exposure", "HedgeIWM", round(h_iwm, 4))
         self.plot("Trident Exposure", "CashSweep", round(bil_w, 4))
         self.plot("Trident Risk", "S_dual", round(self.s_dual, 4))
@@ -2744,16 +3473,22 @@ class ProjectTridentV3(QCAlgorithm):
         ).fillna(zu)
         return (self.SECTOR_WEIGHT * zs + (1.0 - self.SECTOR_WEIGHT) * zu).clip(-4.0, 4.0)
 
-    def _cap_weights(self, raw_w: pd.Series, tier: pd.Series, sector: pd.Series, gross: float = 1.0) -> pd.Series:
+    def _cap_weights(
+        self, raw_w: pd.Series, tier: pd.Series, sector: pd.Series, gross: float = 1.0,
+        cap_lm_override: float = None, cap_small_override: float = None, cap_sector_override: float = None,
+    ) -> pd.Series:
         w = raw_w.clip(lower=0.0).astype(float)
         if w.sum() <= 0.0:
             return w * 0.0
         w = w / w.sum() * gross
+        c_sm = self.cap_small if cap_small_override is None else cap_small_override
+        c_lm = self.cap_lm if cap_lm_override is None else cap_lm_override
+        c_sec = self.cap_sector if cap_sector_override is None else cap_sector_override
         ncap = pd.Series(
-            np.where(tier.reindex(w.index).astype(str).str.startswith("small"), self.CAP_SMALL, self.CAP_LM) * gross,
+            np.where(tier.reindex(w.index).astype(str).str.startswith("small"), c_sm, c_lm) * gross,
             index=w.index,
         )
-        scap = self.CAP_SECTOR * gross
+        scap = c_sec * gross
         sec = sector.reindex(w.index)
         for _ in range(50):
             w = np.minimum(w, ncap)
