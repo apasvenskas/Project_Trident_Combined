@@ -4,6 +4,21 @@ Self-contained QuantConnect LEAN implementation of **Project Trident V3 (Amendme
 
 > **V1 Snapshot:** The Pass 3 single-asset `SPY` Portable Alpha implementation (`16.11%` CAGR, `0.718` QC Sharpe, `1.07` true 252d raw / `0.89` excess Sharpe, `-17.8%` MaxDD, `7,767`–`7,793` orders) is preserved unchanged in [`main_v1.py`](main_v1.py).
 
+## Project File Layout (Multi-File QuantConnect Architecture)
+
+`main.py` is split into 6 flat, zero-circular-import modules using **composition** (strictly single-base `class ProjectTridentV3(QCAlgorithm):` for `pythonnet` CLR compatibility). Upload all 6 files to the root of your QuantConnect project:
+
+| File | Responsibility |
+|:---|:---|
+| [`main.py`](main.py) | Thin `ProjectTridentV3(QCAlgorithm)` orchestrator: lifecycle (`initialize`, `coarse_selection`, `fine_selection`, `on_data`, `on_market_open`, `on_end_of_algorithm`), scheduling, diagnostics & plots |
+| [`config.py`](config.py) | `_NS`/`_per` helpers, `BOOK_CONFIGS`, universe/cap/cost/risk constants (`CONFIG_CONSTANTS`), and `parse_parameters(algo)` |
+| [`fundamentals.py`](fundamentals.py) | `FmpFundamental`, pure extraction helpers, and `FundamentalEngine` (Morningstar rolling 4Q/YTD TTM, exclusions, source-consistent YoY dilution, `q_hist`, price bootstrap, `ivol_126`) |
+| [`scoring.py`](scoring.py) | `ScoringEngine` (Layer 1 Value/Quality/Anti-Junk/Peak/OpLev scoring, momentum/low-vol, turnover buffer, capping, 2-tranche blend, optional short sleeve & Gemini hook) |
+| [`risk_overlay.py`](risk_overlay.py) | `RiskOverlayEngine` (Layers 2 & 3: shadow book, EWMA vol, 63d `IWM` beta, causal `alpha_trend_cut`, `GJR-GARCH`, `S_dual`, `SPY`/`GLD` dual-trend overlay & cash/margin budgeting) |
+| [`execution.py`](execution.py) | `ResearchCostSlippage` and `ExecutionEngine` (Layer 4: 3-phase margin-safe execution, signed overlay/hedge legs, `BIL` cash sweep & intra-month short stop-losses) |
+
+*(Legacy single-file Pass 3 backup [`main_v1.py`](main_v1.py) stays untouched for reference.)*
+
 ## December 27 2026 (Pass 5): Alpha-Sleeve Trend Brake & Un-choked `MA200` `SPY` + `GLD` Overlay
 
 In the Pass 4 run (`Emotional Green Fox`: `14.47%` CAGR, `0.696` QC Sharpe, `1.09` raw / `0.87` excess 252d Sharpe, `vol=13.3%`, `Alpha=0.058`, `Beta=0.22`), `GLD` lifted 2022 (`+7.9%`) and 2025 (`+35.6%`) while shrinking every post-2020 drawdown (`Oct 2026: -14.5% -> -12.6%`, `2025: -10.5% -> -7.0%`, `2022-23: -11.7% -> -9.4%`). Two root causes held back Sharpe and MaxDD:
