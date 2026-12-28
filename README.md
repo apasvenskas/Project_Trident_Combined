@@ -1,6 +1,36 @@
 # Project Trident V3 (QuantConnect LEAN)
 
-Self-contained QuantConnect LEAN implementation of **Project Trident V3 (Amendment A3)**, defaulting to the flagship **`V3_2_Primary_IWM_Neutral`** alpha engine with an optional **Portable Alpha `SPY` Trend/Vol-Target Overlay** (all 8 V3 mandate books switchable via QuantConnect Project Parameters).
+Self-contained QuantConnect LEAN implementation of **Project Trident V3 (Amendment A3)**, defaulting to the flagship **`V3_2_Primary_IWM_Neutral`** alpha engine with a **Causal Alpha-Sleeve Trend Brake + `MA200` Multi-Asset Portable Alpha Overlay (`SPY` + `GLD` + `BIL`)** (all 8 V3 mandate books switchable via QuantConnect Project Parameters).
+
+> **V1 Snapshot:** The Pass 3 single-asset `SPY` Portable Alpha implementation (`16.11%` CAGR, `0.718` QC Sharpe, `1.07` true 252d raw / `0.89` excess Sharpe, `-17.8%` MaxDD, `7,767`–`7,793` orders) is preserved unchanged in [`main_v1.py`](main_v1.py).
+
+## December 27 2026 (Pass 5): Alpha-Sleeve Trend Brake & Un-choked `MA200` `SPY` + `GLD` Overlay
+
+In the Pass 4 run (`Emotional Green Fox`: `14.47%` CAGR, `0.696` QC Sharpe, `1.09` raw / `0.87` excess 252d Sharpe, `vol=13.3%`, `Alpha=0.058`, `Beta=0.22`), `GLD` lifted 2022 (`+7.9%`) and 2025 (`+35.6%`) while shrinking every post-2020 drawdown (`Oct 2026: -14.5% -> -12.6%`, `2025: -10.5% -> -7.0%`, `2022-23: -11.7% -> -9.4%`). Two root causes held back Sharpe and MaxDD:
+- The `-17.8%` drawdown (`2018-01-29 -> 2019-06-04`) originated inside unthrottled `V3_2` itself (Run 2 had `-18.5%` with zero overlay).
+- `MA50` `0.5x` trims + tight `SPY` caps (`0.08/0.65`) pushed idle `BIL` cash drag up to `34%` and starved `2017` (`+5.1%`) / `2021` (`+21.7%`).
+
+**Fixes applied in Pass 5:**
+1. **Strictly causal alpha-sleeve trend brake (`alpha_trend_cut=0.50` default for `V3_2`, range `[0.0, 0.75]`; `0.0` disables).** Tracks `V3_2`'s own hedged alpha equity (`eq_alpha_iwm` driven by `alpha_iwm = r_u - beta_iwm * r_iwm` at `close <= t-1`) against its `EMA50` and `EMA100` (`s_alpha_iwm` smoothed via `EMA5`), scaling `g_target` down by up to `50%` (respecting `l_min`) only during stock-picking alpha drawdowns. Tested locally on `V3_2`: cuts MaxDD `-13.0% -> -8.5%` (`2018-19: -12.6% -> -8.3%`) while improving both Raw (`1.01 -> 1.06`) and Excess (`0.71 -> 0.72`) Sharpe.
+2. **`MA200`-only `SPY` + `GLD` overlay defaults (eliminating `MA50` whipsaws & `34%` `BIL` drag):**
+   - `SPY`: `spy_overlay_vol=0.12`, `spy_overlay_max=0.85`, `spy_overlay_ma50_mult=1.00`, `spy_overlay_bear_mult=0.00`.
+   - `GLD`: `gld_overlay_vol=0.10`, `gld_overlay_max=0.65`, `gld_overlay_ma50_mult=1.00`, `gld_overlay_bear_mult=0.00`.
+   - Existing proportional cash scaling automatically blends `SPY + GLD` near full deployment when both are above `MA200`, expands `SPY` up to `85%` when `GLD` is off, and expands `GLD` up to `65%` + `BIL` when `SPY` is off.
+3. **Diagnostics & plots:** Logs `aCut` in `initialize()` and `V3 Summary`; plots `S_alpha` on the `Trident Risk` chart.
+
+## December 27 2026 (Pass 4): Dual-Trend (`MA50` + `MA200`) Multi-Asset Portable Alpha (`SPY` + `GLD` + `BIL`)
+
+Following the verified Pass 3 runs (`Upgraded Apricot Guanaco` & `Adaptable Violet Cormorant`), the two largest drawdowns (`-17.8%` in Oct 2018–Jun 2019 and `-14.5%` in Oct–Nov 2026) occurred because `SPY < MA200` alone reacted slowly to sharp pullbacks, `bear_mult=0.50` kept half the `SPY` exposure in bear markets, and the overlay held no uncorrelated non-equity asset (`vol=15.0%`).
+
+1. **Dual-trend (`MA50` + `MA200`) strictly causal step-down** (using closes `<= t-1`, decoupled from `shadow_w` / `beta_iwm` / `sigma_alpha_iwm`):
+   - `px >= MA50` and `px >= MA200`: full vol-targeted weight (`clip(vol_tgt / max(vol21, 0.05), 0, max_w)`).
+   - `MA200 <= px < MA50`: multiplies weight by `*_ma50_mult` (default `0.50`).
+   - `px < MA200`: multiplies weight by `*_bear_mult` (default `0.00`, full exit to `BIL`).
+2. **Multi-asset Portable Alpha defaults for `V3_2_Primary_IWM_Neutral`** (other 7 books default to `0.0` unless overridden via Project Parameters):
+   - `SPY`: `spy_overlay_vol=0.08`, `spy_overlay_max=0.65`, `spy_overlay_ma50_mult=0.50`, `spy_overlay_bear_mult=0.00`, `spy_overlay_deadband=0.08`.
+   - `GLD` (conditionally subscribed only when `gld_overlay_vol > 0.0`, `6 bps` round-trip slippage in `research` cost mode): `gld_overlay_vol=0.06`, `gld_overlay_max=0.55`, `gld_overlay_ma50_mult=0.50`, `gld_overlay_bear_mult=0.00`, `gld_overlay_deadband=0.08`.
+3. **Proportional cash- & margin-safe budgeting (`_compute_overlay_targets`).** Net long `SPY` plus `GLD` are proportionally scaled together whenever their sum exceeds available positive cash (`1 - cash_reserve_frac - long_w + short_w`) or gross margin headroom, preserving zero IBKR margin debit interest and Reg-T limits. Phase A executes `BIL`/asset reductions first, Phase B executes increases (`SPY`, `GLD`, `IWM`), and Phase C sweeps remaining idle cash into `BIL`.
+4. **Updated diagnostics:** Runtime stat **`Avg SPY/GLD/IWM`** tracks `spy`, `gld`, `iwm`, `sh`, and `stops`; `V3 Summary` logs `gldOv`, `gld_days`, and `avg_GLD`; exposure chart plots `NetGLD`.
 
 ## December 22 2026 (Pass 3): Option A — Portable Alpha (`V3_2` + Causal `SPY` Trend/Vol-Target Overlay)
 
